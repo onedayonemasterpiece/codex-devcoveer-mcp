@@ -21,7 +21,12 @@
         "mcp": {
           "unit": "regional-knowledge-base.service",
           "scope": "user",
-          "safe_environment_keys": ["RKB_IMPORT_ACTIVITY_CONFIG"]
+          "safe_environment_keys": [
+            "RKB_IMPORT_ACTIVITY_CONFIG",
+            "PYTHONPATH",
+            "RKB_PROJECTS_HUB_READER_CONFIG",
+            "RKB_RELEASE_SHA"
+          ]
         }
       },
       "logs": {
@@ -37,6 +42,14 @@
         "import_activity_reader": {
           "path": "/home/dev/.local/share/regional-knowledge-base/releases/62d9700ad41949c8612ccd3b6fb69f8ac54b7b0d/source/src/regional_knowledge/import_activity_reader.py",
           "mode": 420
+        },
+        "import_activity_descriptor": {
+          "path": "/home/dev/.local/state/regional-knowledge-base/launcher-import-activity.json",
+          "mode": 384
+        },
+        "mcp_service_env": {
+          "path": "/home/dev/.local/share/regional-knowledge-base/releases/62d9700ad41949c8612ccd3b6fb69f8ac54b7b0d/runtime959-regional-knowledge-base.service.env",
+          "mode": 384
         }
       }
     },
