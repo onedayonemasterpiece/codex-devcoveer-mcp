@@ -2,12 +2,25 @@
   "version": 1,
   "projects": {
     "regional-knowledge-base": {
+      "config_presence": {
+        "archive_grant_path": {
+          "path": "/home/dev/.local/state/regional-knowledge-base/service.env",
+          "keys": ["RKB_VIBEPUBLISH_GRANT_FILE"],
+          "path_metadata_keys": {
+            "RKB_VIBEPUBLISH_GRANT_FILE": "/home/dev/.local/state/regional-knowledge-base"
+          }
+        }
+      },
       "github_repo": "onedayonemasterpiece/regional-knowledge-base",
       "services": {
         "bge_controller": {
           "unit": "regional-knowledge-bge-controller.service",
           "scope": "user",
           "safe_environment_keys": []
+        },
+        "mcp": {
+          "unit": "regional-knowledge-base.service",
+          "scope": "user"
         }
       },
       "logs": {
@@ -16,13 +29,13 @@
           "service": "bge_controller"
         }
       },
-      "config_presence": {
-        "archive_grant_path": {
-          "path": "/home/dev/.local/state/regional-knowledge-base/service.env",
-          "keys": ["RKB_VIBEPUBLISH_GRANT_FILE"],
-          "path_metadata_keys": {
-            "RKB_VIBEPUBLISH_GRANT_FILE": "/home/dev/.local/state/regional-knowledge-base"
-          }
+      "runtime_files": {
+        "import_activity_reader": "/home/dev/.local/share/regional-knowledge-base/releases/62d9700ad41949c8612ccd3b6fb69f8ac54b7b0d/source/src/regional_knowledge/import_activity_reader.py"
+      },
+      "host_files": {
+        "import_activity_reader": {
+          "path": "/home/dev/.local/share/regional-knowledge-base/releases/62d9700ad41949c8612ccd3b6fb69f8ac54b7b0d/source/src/regional_knowledge/import_activity_reader.py",
+          "mode": 420
         }
       }
     },
@@ -110,7 +123,13 @@
       "config_presence": {},
       "project_actions": {
         "artifact_preview_street_story": {
-          "argv": ["/usr/bin/python3", "/home/dev/.local/libexec/openai-codex-mcp/maintain-artifacts.py", "--project", "street-story", "--list"],
+          "argv": [
+            "/usr/bin/python3",
+            "/home/dev/.local/libexec/openai-codex-mcp/maintain-artifacts.py",
+            "--project",
+            "street-story",
+            "--list"
+          ],
           "cwd": ".",
           "timeout_seconds": 90,
           "output_bytes": 32768
