@@ -81,7 +81,10 @@ def test_rkb_registration_is_limited_to_approved_controller_and_one_reader_targe
         },
         'mcp': {
             'unit': 'regional-knowledge-base.service', 'scope': 'user',
-            'safe_environment_keys': ['RKB_IMPORT_ACTIVITY_CONFIG'],
+            'safe_environment_keys': [
+                'RKB_IMPORT_ACTIVITY_CONFIG', 'PYTHONPATH',
+                'RKB_PROJECTS_HUB_READER_CONFIG', 'RKB_RELEASE_SHA',
+            ],
         },
     }
     assert rkb['logs'] == {'bge_controller': {
@@ -92,9 +95,17 @@ def test_rkb_registration_is_limited_to_approved_controller_and_one_reader_targe
         'path_metadata_keys': {KEY: ROOT},
     }}
     assert rkb['runtime_files'] == {'import_activity_reader': reader_path}
-    assert rkb['host_files'] == {'import_activity_reader': {
-        'path': reader_path, 'mode': 0o644,
-    }}
+    descriptor_path = '/home/dev/.local/state/regional-knowledge-base/launcher-import-activity.json'
+    service_env_path = (
+        '/home/dev/.local/share/regional-knowledge-base/releases/'
+        '62d9700ad41949c8612ccd3b6fb69f8ac54b7b0d/'
+        'runtime959-regional-knowledge-base.service.env'
+    )
+    assert rkb['host_files'] == {
+        'import_activity_reader': {'path': reader_path, 'mode': 0o644},
+        'import_activity_descriptor': {'path': descriptor_path, 'mode': 0o600},
+        'mcp_service_env': {'path': service_env_path, 'mode': 0o600},
+    }
 
 
 def test_launcher_relay_registration_exposes_only_nonsecret_rkb_activity_metadata():
