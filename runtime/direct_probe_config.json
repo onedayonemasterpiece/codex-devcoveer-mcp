@@ -39,6 +39,19 @@
         }
       }
     },
+    "chatgpt-mcp-launcher": {
+      "services": {
+        "relay": {
+          "unit": "chatgpt-launcher.service",
+          "scope": "user",
+          "safe_environment_keys": [
+            "LAUNCHER_RKB_ACTIVITY_URL",
+            "LAUNCHER_RKB_SERVICE_CREDENTIAL_ID",
+            "LAUNCHER_RKB_SERVICE_CREDENTIAL_EPOCH"
+          ]
+        }
+      }
+    },
     "codex-devcoveer-mcp": {
       "github_repo": "onedayonemasterpiece/codex-devcoveer-mcp",
       "remotes": {
