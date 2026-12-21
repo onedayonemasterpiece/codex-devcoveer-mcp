@@ -60,21 +60,37 @@ def test_missing_and_invalid_opt_in(tmp_path):
         asyncio.run(runtime._config_metadata(cfg, check))
 
 
-def test_rkb_registration_is_limited_to_approved_controller_and_existing_metadata():
+def test_rkb_registration_is_limited_to_approved_controller_and_one_reader_target():
     config = json.loads((Path(__file__).resolve().parents[1] / 'runtime/direct_probe_config.json').read_text())
     rkb = config['projects']['regional-knowledge-base']
-    # Owner approved the controller operational binding on 2026-10-21.
-    # Do not silently add release roots, environment values or other services.
-    assert set(rkb) == {'config_presence', 'github_repo', 'services', 'logs'}
+    # The existing controller metadata approval remains unchanged.
+    # This production rollout adds only the exact MCP restart target and reader file.
+    reader_path = (
+        '/home/dev/.local/share/regional-knowledge-base/releases/'
+        '62d9700ad41949c8612ccd3b6fb69f8ac54b7b0d/source/src/regional_knowledge/'
+        'import_activity_reader.py'
+    )
+    assert set(rkb) == {
+        'config_presence', 'github_repo', 'services', 'logs', 'runtime_files', 'host_files',
+    }
     assert rkb['github_repo'] == 'onedayonemasterpiece/regional-knowledge-base'
-    assert rkb['services'] == {'bge_controller': {
-        'unit': 'regional-knowledge-bge-controller.service', 'scope': 'user',
-        'safe_environment_keys': [],
-    }}
+    assert rkb['services'] == {
+        'bge_controller': {
+            'unit': 'regional-knowledge-bge-controller.service', 'scope': 'user',
+            'safe_environment_keys': [],
+        },
+        'mcp': {
+            'unit': 'regional-knowledge-base.service', 'scope': 'user',
+        },
+    }
     assert rkb['logs'] == {'bge_controller': {
         'type': 'journal', 'service': 'bge_controller',
     }}
     assert rkb['config_presence'] == {'archive_grant_path': {
         'path': ROOT + '/service.env', 'keys': [KEY],
         'path_metadata_keys': {KEY: ROOT},
+    }}
+    assert rkb['runtime_files'] == {'import_activity_reader': reader_path}
+    assert rkb['host_files'] == {'import_activity_reader': {
+        'path': reader_path, 'mode': 0o644,
     }}
