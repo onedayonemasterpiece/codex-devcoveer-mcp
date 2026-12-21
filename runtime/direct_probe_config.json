@@ -2,27 +2,119 @@
   "version": 1,
   "projects": {
     "regional-knowledge-base": {
+      "config_presence": {
+        "archive_grant_path": {
+          "path": "/home/dev/.local/state/regional-knowledge-base/service.env",
+          "keys": [
+            "RKB_VIBEPUBLISH_GRANT_FILE"
+          ],
+          "path_metadata_keys": {
+            "RKB_VIBEPUBLISH_GRANT_FILE": "/home/dev/.local/state/regional-knowledge-base"
+          }
+        },
+        "service_env": {
+          "path": "/home/dev/.local/share/regional-knowledge-base/releases/62d9700ad41949c8612ccd3b6fb69f8ac54b7b0d/runtime959-regional-knowledge-base.service.env",
+          "keys": [
+            "RKB_PRODUCT_LOG_DIR",
+            "RKB_PRODUCT_LOG_MODE",
+            "RKB_BGE_QUEUE_PATH"
+          ]
+        },
+        "bge_service_env": {
+          "path": "/home/dev/.local/share/regional-knowledge-base/releases/62d9700ad41949c8612ccd3b6fb69f8ac54b7b0d/runtime959-regional-knowledge-bge-controller.service.env",
+          "keys": [
+            "RKB_BGE_QUEUE_PATH"
+          ]
+        }
+      },
       "github_repo": "onedayonemasterpiece/regional-knowledge-base",
       "services": {
         "bge_controller": {
           "unit": "regional-knowledge-bge-controller.service",
           "scope": "user",
-          "safe_environment_keys": []
+          "executable": "/usr/bin/python3",
+          "working_directory": "/home/dev/.local/share/regional-knowledge-base/releases/62d9700ad41949c8612ccd3b6fb69f8ac54b7b0d/source",
+          "show_properties": [
+            "ExecStart",
+            "ProtectHome",
+            "ReadWritePaths",
+            "ReadOnlyPaths",
+            "InaccessiblePaths"
+          ],
+          "safe_environment_keys": ["RKB_PRODUCT_LOG_DIR", "RKB_PRODUCT_LOG_MODE"]
+        },
+        "mcp": {
+          "unit": "regional-knowledge-base.service",
+          "scope": "user",
+          "executable": "/home/dev/projects/regional-knowledge-base/.venv/bin/python",
+          "working_directory": "/home/dev/.local/share/regional-knowledge-base/releases/62d9700ad41949c8612ccd3b6fb69f8ac54b7b0d/source",
+          "show_properties": [
+            "ExecStart",
+            "ProtectHome",
+            "ReadWritePaths",
+            "ReadOnlyPaths",
+            "InaccessiblePaths"
+          ],
+          "safe_environment_keys": ["RKB_PRODUCT_LOG_DIR", "RKB_PRODUCT_LOG_MODE", "RKB_BGE_QUEUE_PATH"]
         }
       },
       "logs": {
         "bge_controller": {
           "type": "journal",
           "service": "bge_controller"
+        },
+        "mcp": {
+          "type": "journal",
+          "service": "mcp"
         }
       },
-      "config_presence": {
-        "archive_grant_path": {
-          "path": "/home/dev/.local/state/regional-knowledge-base/service.env",
-          "keys": ["RKB_VIBEPUBLISH_GRANT_FILE"],
-          "path_metadata_keys": {
-            "RKB_VIBEPUBLISH_GRANT_FILE": "/home/dev/.local/state/regional-knowledge-base"
-          }
+      "remotes": {
+        "origin": "onedayonemasterpiece/regional-knowledge-base"
+      },
+      "executables": {
+        "gh": "/usr/bin/gh"
+      },
+      "roots": {
+        "source": "/home/dev/projects/regional-knowledge-base",
+        "releases": "/home/dev/.local/share/regional-knowledge-base/releases",
+        "runtime_state": "/home/dev/.local/state/regional-knowledge-base",
+        "product_telemetry": "/home/dev/artifacts/regional-knowledge-base/20261027T104123Z-import-call-telemetry-20261027/runtime-logs/api",
+        "bge_state": "/home/dev/.local/state/regional-knowledge-base/bge"
+      },
+      "health": {},
+      "runtimes": {
+        "python": {
+          "type": "cli",
+          "argv": [
+            "/usr/bin/python3.14",
+            "--version"
+          ]
+        },
+        "mcp_python": {
+          "type": "cli",
+          "argv": [
+            "/home/dev/projects/regional-knowledge-base/.venv/bin/python",
+            "--version"
+          ]
+        }
+      },
+      "runtime_files": {
+        "server": "/home/dev/.local/share/regional-knowledge-base/releases/62d9700ad41949c8612ccd3b6fb69f8ac54b7b0d/source/src/regional_knowledge/server.py",
+        "original_intake_controller": "/home/dev/.local/share/regional-knowledge-base/releases/62d9700ad41949c8612ccd3b6fb69f8ac54b7b0d/source/src/regional_knowledge/original_intake_controller.py",
+        "kaggle_importer": "/home/dev/.local/share/regional-knowledge-base/releases/62d9700ad41949c8612ccd3b6fb69f8ac54b7b0d/source/src/regional_knowledge/kaggle_importer.py",
+        "kaggle_native_source_intake": "/home/dev/.local/share/regional-knowledge-base/releases/62d9700ad41949c8612ccd3b6fb69f8ac54b7b0d/source/src/regional_knowledge/kaggle_native_source_intake.py",
+        "kaggle_recovery_dispatch": "/home/dev/.local/share/regional-knowledge-base/releases/62d9700ad41949c8612ccd3b6fb69f8ac54b7b0d/source/src/regional_knowledge/kaggle_recovery_dispatch.py",
+        "import_activity_reader": "/home/dev/.local/share/regional-knowledge-base/releases/62d9700ad41949c8612ccd3b6fb69f8ac54b7b0d/source/src/regional_knowledge/import_activity_reader.py",
+        "source_page_progress": "/home/dev/.local/share/regional-knowledge-base/releases/62d9700ad41949c8612ccd3b6fb69f8ac54b7b0d/source/src/regional_knowledge/source_page_progress.py",
+        "control_spool": "/home/dev/.local/share/regional-knowledge-base/releases/62d9700ad41949c8612ccd3b6fb69f8ac54b7b0d/source/src/regional_knowledge/control_spool.py",
+        "product_telemetry": "/home/dev/.local/share/regional-knowledge-base/releases/62d9700ad41949c8612ccd3b6fb69f8ac54b7b0d/source/src/regional_knowledge/product_telemetry.py",
+        "import_timeline": "/home/dev/.local/share/regional-knowledge-base/releases/62d9700ad41949c8612ccd3b6fb69f8ac54b7b0d/source/scripts/import_timeline.py",
+        "queue_db": "/home/dev/.local/state/regional-knowledge-base/bge/queue.sqlite"
+      },
+      "host_files": {
+        "import_activity_reader": {
+          "path": "/home/dev/.local/share/regional-knowledge-base/releases/62d9700ad41949c8612ccd3b6fb69f8ac54b7b0d/source/src/regional_knowledge/import_activity_reader.py",
+          "mode": 420
         }
       }
     },
@@ -110,7 +202,13 @@
       "config_presence": {},
       "project_actions": {
         "artifact_preview_street_story": {
-          "argv": ["/usr/bin/python3", "/home/dev/.local/libexec/openai-codex-mcp/maintain-artifacts.py", "--project", "street-story", "--list"],
+          "argv": [
+            "/usr/bin/python3",
+            "/home/dev/.local/libexec/openai-codex-mcp/maintain-artifacts.py",
+            "--project",
+            "street-story",
+            "--list"
+          ],
           "cwd": ".",
           "timeout_seconds": 90,
           "output_bytes": 32768
