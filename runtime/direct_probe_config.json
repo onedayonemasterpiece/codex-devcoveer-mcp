@@ -64,6 +64,12 @@
             "LAUNCHER_RKB_SERVICE_CREDENTIAL_EPOCH"
           ]
         }
+      },
+      "host_files": {
+        "relay_release_override": {
+          "path": "/home/dev/.config/systemd/user/chatgpt-launcher.service.d/zz-rkb-six-hour-work123.conf",
+          "mode": 384
+        }
       }
     },
     "codex-devcoveer-mcp": {
