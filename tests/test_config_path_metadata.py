@@ -94,3 +94,22 @@ def test_rkb_registration_is_limited_to_approved_controller_and_one_reader_targe
     assert rkb['host_files'] == {'import_activity_reader': {
         'path': reader_path, 'mode': 0o644,
     }}
+
+
+def test_launcher_relay_registration_exposes_only_nonsecret_rkb_activity_metadata():
+    config = json.loads((Path(__file__).resolve().parents[1] / 'runtime/direct_probe_config.json').read_text())
+    launcher = config['projects']['chatgpt-mcp-launcher']
+    assert launcher == {
+        'services': {
+            'relay': {
+                'unit': 'chatgpt-launcher.service',
+                'scope': 'user',
+                'safe_environment_keys': [
+                    'LAUNCHER_RKB_ACTIVITY_URL',
+                    'LAUNCHER_RKB_SERVICE_CREDENTIAL_ID',
+                    'LAUNCHER_RKB_SERVICE_CREDENTIAL_EPOCH',
+                ],
+            },
+        },
+    }
+    assert 'LAUNCHER_RKB_ACTIVITY_TOKEN' not in launcher['services']['relay']['safe_environment_keys']
