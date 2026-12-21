@@ -20,7 +20,8 @@
         },
         "mcp": {
           "unit": "regional-knowledge-base.service",
-          "scope": "user"
+          "scope": "user",
+          "safe_environment_keys": ["RKB_IMPORT_ACTIVITY_CONFIG"]
         }
       },
       "logs": {
