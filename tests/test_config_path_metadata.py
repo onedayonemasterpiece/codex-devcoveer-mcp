@@ -123,5 +123,11 @@ def test_launcher_relay_registration_exposes_only_nonsecret_rkb_activity_metadat
                 ],
             },
         },
+        'host_files': {
+            'relay_release_override': {
+                'path': '/home/dev/.config/systemd/user/chatgpt-launcher.service.d/zz-rkb-six-hour-work123.conf',
+                'mode': 0o600,
+            },
+        },
     }
     assert 'LAUNCHER_RKB_ACTIVITY_TOKEN' not in launcher['services']['relay']['safe_environment_keys']
