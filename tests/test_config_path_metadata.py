@@ -81,6 +81,7 @@ def test_rkb_registration_is_limited_to_approved_controller_and_one_reader_targe
         },
         'mcp': {
             'unit': 'regional-knowledge-base.service', 'scope': 'user',
+            'safe_environment_keys': ['RKB_IMPORT_ACTIVITY_CONFIG'],
         },
     }
     assert rkb['logs'] == {'bge_controller': {
