@@ -27,7 +27,7 @@ Canonical host locations remain:
 
 ## Kaggle CLI proxy
 
-The canonical MCP exposes a transparent host-side Kaggle CLI through `kaggle_profiles` and `kaggle_cli`. Project routing, credential sources, and the raw stdout/stderr/exit-code contract are documented in [Kaggle CLI proxy](docs/kaggle-cli-proxy.md).
+The canonical MCP exposes one host-side `kaggle_cli` tool. Project routing, credential sources, and the raw stdout/stderr/exit-code contract are documented in [Kaggle CLI proxy](docs/kaggle-cli-proxy.md).
 
 ## Repository policy
 
