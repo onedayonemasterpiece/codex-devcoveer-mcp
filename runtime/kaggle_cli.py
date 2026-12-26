@@ -14,7 +14,6 @@ HOME = Path("/home/dev")
 ENV_FILE = HOME / ".env"
 PROJECTS_ROOT = HOME / "projects"
 KAGGLE_EXECUTABLE = HOME / ".local/bin/kaggle"
-PROFILES = ("richss777", "zigomaro")
 _DEFAULT_PROFILE = "zigomaro"
 _PROJECT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$")
@@ -27,12 +26,6 @@ class KaggleCLIError(RuntimeError):
         self.status = status
 
 
-KAGGLE_PROFILES_INPUT_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "properties": {},
-    "additionalProperties": False,
-}
-
 KAGGLE_CLI_INPUT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -41,14 +34,10 @@ KAGGLE_CLI_INPUT_SCHEMA: dict[str, Any] = {
             "minLength": 1,
             "maxLength": 128,
             "description": (
-                "DevCoveer project id. The server routes events-bot* projects to richss777 "
-                "and all other projects to zigomaro, and runs the CLI in that project directory."
+                "Optional DevCoveer project id. events-bot* projects use richss777; "
+                "other named projects use zigomaro. Omit it for account-wide commands "
+                "on the default zigomaro account from the home directory."
             ),
-        },
-        "profile": {
-            "type": "string",
-            "enum": ["rich", "richss777", "zigomaro"],
-            "description": "Optional explicit Kaggle profile; overrides project routing.",
         },
         "argv": {
             "type": "array",
@@ -70,15 +59,6 @@ KAGGLE_CLI_INPUT_SCHEMA: dict[str, Any] = {
     "required": ["argv"],
     "additionalProperties": False,
 }
-
-
-def _canonical_profile(profile: str) -> str:
-    value = profile.strip().lower()
-    if value == "rich":
-        return "richss777"
-    if value in PROFILES:
-        return value
-    raise KaggleCLIError("unknown_profile", f"Unknown Kaggle profile: {profile!r}", status="denied")
 
 
 def _credential_keys(profile: str) -> tuple[str, str, str]:
@@ -130,7 +110,7 @@ def _read_env_file(path: Path, allowed_keys: set[str]) -> dict[str, str]:
 
 
 def _load_credentials(profile: str) -> tuple[str, str, str]:
-    canonical = _canonical_profile(profile)
+    canonical = profile
     username_key, key_key, token_key = _credential_keys(canonical)
     values = _read_env_file(ENV_FILE, {username_key, key_key, token_key})
     username = _normalise_legacy_value(values.get(username_key, ""))
@@ -183,32 +163,6 @@ def _project_cwd(project: str | None) -> Path:
     return resolved
 
 
-def get_kaggle_profiles() -> dict[str, Any]:
-    profiles: list[dict[str, Any]] = []
-    for profile in PROFILES:
-        try:
-            username, credential_type, _secret = _load_credentials(profile)
-            configured, identity, error = True, username, None
-        except KaggleCLIError as exc:
-            configured, identity = False, None
-            error = {"category": exc.category, "message": str(exc)}
-        profiles.append({
-            "id": profile,
-            "username": identity,
-            "aliases": ["rich"] if profile == "richss777" else [],
-            "source": "env",
-            "credential_type": credential_type if configured else None,
-            "configured": configured,
-            "error": error,
-        })
-    return {
-        "status": "ok",
-        "profiles": profiles,
-        "project_routing": [{"project_prefix": "events-bot", "profile": "richss777"}],
-        "default_profile": _DEFAULT_PROFILE,
-        "note": "configured means credentials are present; live Kaggle API access is tested by kaggle_cli.",
-    }
-
 
 async def run_kaggle_cli(arguments: dict[str, Any]) -> dict[str, Any]:
     argv = arguments.get("argv")
@@ -223,16 +177,11 @@ async def run_kaggle_cli(arguments: dict[str, Any]) -> dict[str, Any]:
             status="denied",
         )
 
-    if arguments.get("profile"):
-        selected = _canonical_profile(str(arguments["profile"]))
-    elif arguments.get("project"):
-        selected = _profile_for_project(str(arguments["project"]))
-    else:
-        raise KaggleCLIError(
-            "profile_required",
-            "Pass either project for automatic routing or profile for explicit profile selection.",
-            status="denied",
-        )
+    selected = (
+        _profile_for_project(str(arguments["project"]))
+        if arguments.get("project")
+        else _DEFAULT_PROFILE
+    )
 
     username, credential_type, secret = _load_credentials(selected)
     cwd = _project_cwd(arguments.get("project"))

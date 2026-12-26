@@ -1681,9 +1681,7 @@ from direct_ops_gateway import (
 from direct_tool_catalog import build_tool_refresh_listen_handler
 from kaggle_cli import (
     KAGGLE_CLI_INPUT_SCHEMA,
-    KAGGLE_PROFILES_INPUT_SCHEMA,
     KaggleCLIError,
-    get_kaggle_profiles as _get_kaggle_profiles,
     run_kaggle_cli as _run_kaggle_cli,
 )
 from process_support import validation_message as _validation_message
@@ -1852,15 +1850,9 @@ STREET_STORY_DEPLOYMENT_RECEIPT_INPUT_SCHEMA: dict[str, Any] = {
         input_schema=CONSULT_MODEL_INPUT_SCHEMA, output_schema=GENERIC_OUTPUT_SCHEMA,
         annotations=types.ToolAnnotations(read_only_hint=False, destructive_hint=False,
             idempotent_hint=False, open_world_hint=True)),
-    types.Tool(name="kaggle_profiles", title="List configured Kaggle profiles",
-        description=("Return the real local Kaggle profile identities and project routing. "
-            "Credential values are never returned; configured status is not a live API test."),
-        input_schema=KAGGLE_PROFILES_INPUT_SCHEMA, output_schema=GENERIC_OUTPUT_SCHEMA,
-        annotations=types.ToolAnnotations(read_only_hint=True, destructive_hint=False,
-            idempotent_hint=True, open_world_hint=False)),
     types.Tool(name="kaggle_cli", title="Run Kaggle CLI directly",
         description=("Run the installed DevCoveer kaggle executable with the supplied argv unchanged. "
-            "Pass project for automatic account routing and project working directory, or profile for an explicit account. "
+            "Pass project for project-local commands; events-bot* routes to richss777 and all other projects to zigomaro. Omit it for account-wide commands on the default zigomaro account. "
             "stdout, stderr and exit code are returned directly. No shell is used; authentication commands are excluded."),
         input_schema=KAGGLE_CLI_INPUT_SCHEMA, output_schema=GENERIC_OUTPUT_SCHEMA,
         annotations=types.ToolAnnotations(read_only_hint=False, destructive_hint=True,
@@ -1957,7 +1949,7 @@ STREET_STORY_DEPLOYMENT_RECEIPT_INPUT_SCHEMA: dict[str, Any] = {
 '''
     source = replace_once(source, tool_anchor, tool_block + tool_anchor, "tool catalog")
     validator_anchor = '    "council_run": Draft202012Validator(COUNCIL_RUN_INPUT_SCHEMA),\n'
-    validators = ('    "kaggle_profiles": Draft202012Validator(KAGGLE_PROFILES_INPUT_SCHEMA),\n'
+    validators = (''
                   '    "kaggle_cli": Draft202012Validator(KAGGLE_CLI_INPUT_SCHEMA),\n'
                   '    "consult_model": Draft202012Validator(CONSULT_MODEL_INPUT_SCHEMA),\n'
                   '    "direct_ops_v2": Draft202012Validator(DIRECT_OPS_V2_INPUT_SCHEMA),\n'
@@ -2417,13 +2409,6 @@ STREET_STORY_DEPLOYMENT_RECEIPT_INPUT_SCHEMA: dict[str, Any] = {
                 "advisory": True, "automaticFallback": False, "markdownOnCompletion": True,
                 "content": "Consultation started. Poll taskId with read_task; terminal readback returns the Markdown artifact.",
             })
-
-        if name == "kaggle_profiles":
-            try:
-                return _tool_result(_get_kaggle_profiles())
-            except KaggleCLIError as exc:
-                return _tool_result({"status": exc.status, "errorCategory": exc.category,
-                    "content": str(exc)}, error=True)
 
         if name == "kaggle_cli":
             try:

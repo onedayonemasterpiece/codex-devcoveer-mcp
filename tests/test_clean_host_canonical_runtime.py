@@ -125,8 +125,10 @@ def test_clean_host_builder_materializes_current_tools_and_policy() -> None:
         assert 'name="project_action"' in bridge
         assert 'name="host_action"' in bridge
         assert 'name="consult_model"' in bridge
-        assert 'name="kaggle_profiles"' in bridge
+        assert 'name="kaggle_profiles"' not in bridge
         assert 'name="kaggle_cli"' in bridge
+        assert "KAGGLE_PROFILES_INPUT_SCHEMA" not in bridge
+        assert "_get_kaggle_profiles" not in bridge
         assert (out / "model_consult.py").is_file()
         assert 'reason = "adaptive_opencode_default"' in bridge
         assert 'eligible = [m for m in _routing_candidates' in bridge

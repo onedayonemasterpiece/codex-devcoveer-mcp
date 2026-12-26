@@ -8,15 +8,17 @@ from pathlib import Path
 import kaggle_cli
 
 
-def test_only_existing_environment_profiles_are_supported() -> None:
-    assert kaggle_cli.PROFILES == ("richss777", "zigomaro")
+def test_kaggle_cli_exposes_one_tool_schema_and_two_credential_mappings() -> None:
+    assert set(kaggle_cli.KAGGLE_CLI_INPUT_SCHEMA["properties"]) == {
+        "project", "argv", "timeout_seconds"
+    }
+    assert kaggle_cli.KAGGLE_CLI_INPUT_SCHEMA["required"] == ["argv"]
     assert kaggle_cli._credential_keys("richss777") == (
         "KAGGLE_USERNAME", "KAGGLE_KEY", "KAGGLE_API_TOKEN"
     )
     assert kaggle_cli._credential_keys("zigomaro") == (
         "KAGGLE_RKB_USERNAME", "KAGGLE_RKB_KEY", "KAGGLE_RKB_API_TOKEN"
     )
-    assert not hasattr(kaggle_cli, "PROFILE_SOURCES")
 
 
 def test_project_routing_uses_events_bot_account_only_for_events_bot_family() -> None:
@@ -56,27 +58,9 @@ def test_legacy_values_and_rich_api_token_are_supported(tmp_path: Path, monkeypa
     )
     monkeypatch.setattr(kaggle_cli, "ENV_FILE", env_path)
     assert kaggle_cli._normalise_legacy_value('"zigomaro"') == "zigomaro"
-    assert kaggle_cli._load_credentials("rich") == (
+    assert kaggle_cli._load_credentials("richss777") == (
         "richss777", "api_token", "api-token-value"
     )
-
-
-def test_profiles_output_never_contains_credential_values(tmp_path: Path, monkeypatch) -> None:
-    env_path = tmp_path / ".env"
-    env_path.write_text(
-        "\n".join([
-            "KAGGLE_USERNAME=richss777",
-            "KAGGLE_KEY=rich-private-value",
-            "KAGGLE_RKB_USERNAME=zigomaro",
-            "KAGGLE_RKB_KEY=rkb-private-value",
-        ]),
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(kaggle_cli, "ENV_FILE", env_path)
-    payload = json.dumps(kaggle_cli.get_kaggle_profiles())
-    assert "richss777" in payload and "zigomaro" in payload
-    assert "rich-private-value" not in payload
-    assert "rkb-private-value" not in payload
 
 
 def test_cli_forwards_argv_and_uses_only_selected_profile_env(tmp_path: Path, monkeypatch) -> None:
@@ -112,10 +96,28 @@ def test_cli_forwards_argv_and_uses_only_selected_profile_env(tmp_path: Path, mo
     assert "very-private-value" not in json.dumps(result)
 
 
-def test_cli_requires_explicit_project_or_profile() -> None:
-    try:
-        asyncio.run(kaggle_cli.run_kaggle_cli({"argv": ["kernels", "list"]}))
-    except kaggle_cli.KaggleCLIError as exc:
-        assert exc.category == "profile_required"
-    else:
-        raise AssertionError("profile routing without project/profile must fail")
+
+def test_cli_defaults_to_rkb_account_without_project(tmp_path: Path, monkeypatch) -> None:
+    env_path = tmp_path / ".env"
+    env_path.write_text(
+        "\n".join([
+            "KAGGLE_RKB_USERNAME=zigomaro",
+            "KAGGLE_RKB_KEY=x",
+        ]),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(kaggle_cli, "ENV_FILE", env_path)
+    monkeypatch.setattr(kaggle_cli, "HOME", tmp_path)
+    monkeypatch.setattr(kaggle_cli, "KAGGLE_EXECUTABLE", Path(sys.executable))
+    script = (
+        "import json,os; "
+        "print(json.dumps({'username':os.environ.get('KAGGLE_USERNAME'),"
+        "'key_present':bool(os.environ.get('KAGGLE_KEY'))}))"
+    )
+    result = asyncio.run(kaggle_cli.run_kaggle_cli({"argv": ["-c", script]}))
+    payload = json.loads(result["stdout"])
+    assert result["exit_code"] == 0
+    assert result["profile"] == "zigomaro"
+    assert result["username"] == "zigomaro"
+    assert result["cwd"] == str(tmp_path)
+    assert payload == {"username": "zigomaro", "key_present": True}

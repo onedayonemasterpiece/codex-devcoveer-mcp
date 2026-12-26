@@ -1,48 +1,52 @@
 # Kaggle CLI proxy
 
-The canonical DevCoveer MCP exposes the installed host Kaggle CLI through two tools:
+The canonical DevCoveer MCP exposes one tool: `kaggle_cli`.
 
-- \`kaggle_profiles\` returns the configured account identities, credential type/presence, and project routing. It does not claim that a profile has live API access.
-- \`kaggle_cli\` passes the supplied \`argv\` directly to the host \`kaggle\` executable. It returns the CLI's exit code, stdout, and stderr without parsing or rewriting them.
+It passes `argv` directly to the installed host `kaggle` executable and returns the CLI exit code, stdout, and stderr. No shell is involved; non-zero CLI exit codes are returned as command results rather than MCP transport errors.
 
-## Project routing
+## Account routing
 
-- Projects whose id is \`events-bot\` or begins with \`events-bot-\` use the \`richss777\` account (alias: \`rich\`).
-- All other projects use \`zigomaro\` by default.
-- An explicit \`profile\` overrides automatic project routing.
+- Pass `project` for project-local commands. Projects named `events-bot` or beginning `events-bot-` use the `richss777` account.
+- Other named projects use the `zigomaro` account.
+- Omit `project` for account-wide commands on the default `zigomaro` account; the CLI runs from the DevCoveer home directory.
 
-Pass \`project\` when running project-local commands such as \`kernels push\`; the MCP resolves that project and runs the CLI in its checkout. Pass \`profile\` for account-wide commands that do not require a project directory.
+There is no separate profile-listing tool or manual profile override. The selected account is deterministic from the project; the response includes the selected profile and username.
 
 ## Authentication boundary
 
 Credentials stay on DevCoveer and are read from the existing local stores:
 
-- \`richss777\`: \`KAGGLE_USERNAME\`, \`KAGGLE_KEY\`, or \`KAGGLE_API_TOKEN\` in \`/home/dev/.env\`.
-- \`zigomaro\` (the RKB account): \`KAGGLE_RKB_USERNAME\` and \`KAGGLE_RKB_KEY\` in \`/home/dev/.env\`, matching the existing RKB Kaggle CLI path.
+- `richss777`: `KAGGLE_USERNAME`, `KAGGLE_KEY`, or `KAGGLE_API_TOKEN` in `/home/dev/.env`.
+- `zigomaro` (the RKB account): `KAGGLE_RKB_USERNAME` and `KAGGLE_RKB_KEY` in `/home/dev/.env`, matching the existing RKB Kaggle CLI path.
 
-The selected profile is injected only into the child CLI process. Other inherited \`KAGGLE_*\` environment values are removed first, and the CLI receives a fresh temporary \`KAGGLE_CONFIG_DIR\` so one profile cannot silently override another. No credential value is returned by \`kaggle_profiles\` or added to the result object.
+The selected profile is injected only into the child CLI process. Other inherited `KAGGLE_*` environment values are removed first, and the CLI receives a fresh temporary `KAGGLE_CONFIG_DIR` so one profile cannot silently override another. Credential values are never returned.
 
-Authentication subcommands (\`kaggle auth ...\`) are intentionally not exposed. They remain an operator-managed DevCoveer login/refresh task. The proxy does not start browser login flows, refresh credentials, or silently fall back to another account.
+Authentication subcommands (`kaggle auth ...`) are intentionally not exposed. They remain an operator-managed DevCoveer login/refresh task. The proxy does not start browser login flows, refresh credentials, or silently fall back to another account.
 
-## Current live profile verification (2026-12-26)
+## Current live account verification (2026-12-26)
 
-- `richss777`: the installed Kaggle CLI completed `kernels list --mine --page-size 1 --csv` successfully and returned `richss777/parse-qtickets`.
-- `zigomaro`: the first proxy check used the wrong `kaggle.json` source and was not a valid test of the RKB account. The existing RKB `.env` pair was then tested with the installed Kaggle CLI 2.2.4: `datasets status zigomaro/rkb-pg-checkpoints` returned `ready` (version 1188), and `datasets files` returned all four source files. The proxy now reads that same dedicated pair.
+- `richss777`: `kernels list --mine --page-size 1 --csv` completed successfully and returned `richss777/parse-qtickets`.
+- `zigomaro`: `datasets status zigomaro/rkb-pg-checkpoints --format json` returned `ready` (version 1188).
 
 ## Usage
 
-\`\`\`json
+Project-local RKB command:
+
+```json
 {
   "project": "regional-knowledge-base",
-  "argv": ["kernels", "list", "--mine", "--csv"]
+  "argv": ["datasets", "status", "zigomaro/rkb-pg-checkpoints", "--format", "json"]
 }
-\`\`\`
+```
 
-\`\`\`json
+Account-wide command on the default RKB account (omit `project`):
+
+```json
 {
-  "profile": "rich",
-  "argv": ["kernels", "list", "--mine", "--csv"]
+  "argv": ["kernels", "list", "--mine", "--page-size", "1", "--csv"]
 }
-\`\`\`
+```
 
-\`argv\` contains the CLI arguments after the executable name. No shell is involved; strings and argument order are passed as supplied. A non-zero CLI exit code is returned as data rather than converted into a proxy error. The only timeout handling is process termination after the requested deadline.
+To run an account-wide Events Bot command, pass an Events Bot project such as `events-bot-new` as `project`; routing still uses the same deterministic rule.
+
+`argv` contains the CLI arguments after the executable name. No shell is involved; strings and argument order are passed as supplied. The only timeout handling is process termination after the requested deadline.
