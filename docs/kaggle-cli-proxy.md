@@ -18,7 +18,7 @@ Pass \`project\` when running project-local commands such as \`kernels push\`; t
 Credentials stay on DevCoveer and are read from the existing local stores:
 
 - \`richss777\`: \`KAGGLE_USERNAME\`, \`KAGGLE_KEY\`, or \`KAGGLE_API_TOKEN\` in \`/home/dev/.env\`.
-- \`zigomaro\`: username/key in \`/home/dev/.local/share/devcoveer/auth/kaggle/kaggle.json\`, or a modern \`access_token\` file beside it.
+- \`zigomaro\` (the RKB account): \`KAGGLE_RKB_USERNAME\` and \`KAGGLE_RKB_KEY\` in \`/home/dev/.env\`, matching the existing RKB Kaggle CLI path.
 
 The selected profile is injected only into the child CLI process. Other inherited \`KAGGLE_*\` environment values are removed first, and the CLI receives a fresh temporary \`KAGGLE_CONFIG_DIR\` so one profile cannot silently override another. No credential value is returned by \`kaggle_profiles\` or added to the result object.
 
@@ -27,7 +27,7 @@ Authentication subcommands (\`kaggle auth ...\`) are intentionally not exposed. 
 ## Current live profile verification (2026-12-26)
 
 - `richss777`: the installed Kaggle CLI completed `kernels list --mine --page-size 1 --csv` successfully and returned `richss777/parse-qtickets`.
-- `zigomaro`: the local legacy `kaggle.json` username/key pair is readable, but the live API call returned Kaggle's `Authentication required to call the Kaggle API` response (exit code 1). The profile is therefore present but not currently authenticated. A fresh API token placed at `/home/dev/.local/share/devcoveer/auth/kaggle/access_token` will take precedence automatically; the owner must generate/refresh that token. The proxy does not silently substitute the `richss777` account.
+- `zigomaro`: the first proxy check used the wrong `kaggle.json` source and was not a valid test of the RKB account. The existing RKB `.env` pair was then tested with the installed Kaggle CLI 2.2.4: `datasets status zigomaro/rkb-pg-checkpoints` returned `ready` (version 1188), and `datasets files` returned all four source files. The proxy now reads that same dedicated pair.
 
 ## Usage
 
