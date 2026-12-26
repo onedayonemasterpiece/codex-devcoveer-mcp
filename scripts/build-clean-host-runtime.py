@@ -282,7 +282,7 @@ DIRECT_FILES = (
     "direct_probe_project_git.py", "direct_probe_project_files.py",
     "direct_probe_project_github.py", "direct_probe_host.py",
     "direct_probe_host_services.py", "direct_probe_host_runtime.py",
-    "direct_probe_disk_forensics.py", "direct_ops2.py", "direct_ops2_host.py", "direct_ops2_worktrees.py", "direct_jobs.py", "direct_job_runner.py", "direct_github_actions.py", "direct_ops_gateway.py", "direct_tool_catalog.py", "incident_registry.py", "process_recovery.py", "process_support.py", "product_delivery.py", "projects_hub_edge_operator.py", "requirements_guard.py", "reuse_quality.py", "nvidia_council.py",
+    "direct_probe_disk_forensics.py", "direct_ops2.py", "direct_ops2_host.py", "direct_ops2_worktrees.py", "direct_jobs.py", "direct_job_runner.py", "direct_github_actions.py", "direct_ops_gateway.py", "direct_tool_catalog.py", "kaggle_cli.py", "incident_registry.py", "process_recovery.py", "process_support.py", "product_delivery.py", "projects_hub_edge_operator.py", "requirements_guard.py", "reuse_quality.py", "nvidia_council.py",
 )
 
 def sha(path: Path) -> str:
@@ -1679,6 +1679,13 @@ from direct_ops_gateway import (
     run_direct_ops_v2 as _run_direct_ops_v2,
 )
 from direct_tool_catalog import build_tool_refresh_listen_handler
+from kaggle_cli import (
+    KAGGLE_CLI_INPUT_SCHEMA,
+    KAGGLE_PROFILES_INPUT_SCHEMA,
+    KaggleCLIError,
+    get_kaggle_profiles as _get_kaggle_profiles,
+    run_kaggle_cli as _run_kaggle_cli,
+)
 from process_support import validation_message as _validation_message
 from workspace_selection import workspace_context
 from incident_registry import preflight_incident as _preflight_incident
@@ -1845,6 +1852,19 @@ STREET_STORY_DEPLOYMENT_RECEIPT_INPUT_SCHEMA: dict[str, Any] = {
         input_schema=CONSULT_MODEL_INPUT_SCHEMA, output_schema=GENERIC_OUTPUT_SCHEMA,
         annotations=types.ToolAnnotations(read_only_hint=False, destructive_hint=False,
             idempotent_hint=False, open_world_hint=True)),
+    types.Tool(name="kaggle_profiles", title="List configured Kaggle profiles",
+        description=("Return the real local Kaggle profile identities and project routing. "
+            "Credential values are never returned; configured status is not a live API test."),
+        input_schema=KAGGLE_PROFILES_INPUT_SCHEMA, output_schema=GENERIC_OUTPUT_SCHEMA,
+        annotations=types.ToolAnnotations(read_only_hint=True, destructive_hint=False,
+            idempotent_hint=True, open_world_hint=False)),
+    types.Tool(name="kaggle_cli", title="Run Kaggle CLI directly",
+        description=("Run the installed DevCoveer kaggle executable with the supplied argv unchanged. "
+            "Pass project for automatic account routing and project working directory, or profile for an explicit account. "
+            "stdout, stderr and exit code are returned directly. No shell is used; authentication commands are excluded."),
+        input_schema=KAGGLE_CLI_INPUT_SCHEMA, output_schema=GENERIC_OUTPUT_SCHEMA,
+        annotations=types.ToolAnnotations(read_only_hint=False, destructive_hint=True,
+            idempotent_hint=False, open_world_hint=True)),
     types.Tool(name="direct_ops_v2", title="Run stable Direct Ops gateway",
         description=("Cache-resistant deterministic project/host operator gateway. "
             "Use operation=describe to discover current operations and payload schemas. "
@@ -1937,7 +1957,9 @@ STREET_STORY_DEPLOYMENT_RECEIPT_INPUT_SCHEMA: dict[str, Any] = {
 '''
     source = replace_once(source, tool_anchor, tool_block + tool_anchor, "tool catalog")
     validator_anchor = '    "council_run": Draft202012Validator(COUNCIL_RUN_INPUT_SCHEMA),\n'
-    validators = ('    "consult_model": Draft202012Validator(CONSULT_MODEL_INPUT_SCHEMA),\n'
+    validators = ('    "kaggle_profiles": Draft202012Validator(KAGGLE_PROFILES_INPUT_SCHEMA),\n'
+                  '    "kaggle_cli": Draft202012Validator(KAGGLE_CLI_INPUT_SCHEMA),\n'
+                  '    "consult_model": Draft202012Validator(CONSULT_MODEL_INPUT_SCHEMA),\n'
                   '    "direct_ops_v2": Draft202012Validator(DIRECT_OPS_V2_INPUT_SCHEMA),\n'
                   '    "project_probe": Draft202012Validator(PROJECT_PROBE_INPUT_SCHEMA),\n'
                   '    "host_probe": Draft202012Validator(HOST_PROBE_INPUT_SCHEMA),\n'
@@ -2395,6 +2417,25 @@ STREET_STORY_DEPLOYMENT_RECEIPT_INPUT_SCHEMA: dict[str, Any] = {
                 "advisory": True, "automaticFallback": False, "markdownOnCompletion": True,
                 "content": "Consultation started. Poll taskId with read_task; terminal readback returns the Markdown artifact.",
             })
+
+        if name == "kaggle_profiles":
+            try:
+                return _tool_result(_get_kaggle_profiles())
+            except KaggleCLIError as exc:
+                return _tool_result({"status": exc.status, "errorCategory": exc.category,
+                    "content": str(exc)}, error=True)
+
+        if name == "kaggle_cli":
+            try:
+                cli_arguments = dict(arguments)
+                if project is not None:
+                    cli_arguments["project"] = project.canonical
+                result = await _run_kaggle_cli(cli_arguments)
+                # Non-zero CLI exit codes are data, not MCP transport errors.
+                return _tool_result(result)
+            except KaggleCLIError as exc:
+                return _tool_result({"status": exc.status, "errorCategory": exc.category,
+                    "content": str(exc)}, error=True)
 
         if name == "direct_ops_v2":
             assert project is not None
