@@ -11,26 +11,11 @@ from pathlib import Path
 from typing import Any
 
 HOME = Path("/home/dev")
+ENV_FILE = HOME / ".env"
 PROJECTS_ROOT = HOME / "projects"
 KAGGLE_EXECUTABLE = HOME / ".local/bin/kaggle"
-PROFILE_SOURCES: dict[str, dict[str, str]] = {
-    "richss777": {
-        "source": "env",
-        "path": str(HOME / ".env"),
-        "alias": "rich",
-    },
-    "zigomaro": {
-        "source": "env",
-        "path": str(HOME / ".env"),
-        "alias": "zigomaro",
-        "username_key": "KAGGLE_RKB_USERNAME",
-        "key_key": "KAGGLE_RKB_KEY",
-        "api_token_key": "KAGGLE_RKB_API_TOKEN",
-    },
-}
-PROFILE_ALIASES = {"rich": "richss777", "richss777": "richss777", "zigomaro": "zigomaro"}
-PROJECT_PROFILE_PREFIXES = (("events-bot", "richss777"),)
-DEFAULT_PROFILE = "zigomaro"
+PROFILES = ("richss777", "zigomaro")
+_DEFAULT_PROFILE = "zigomaro"
 _PROJECT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$")
 
@@ -88,37 +73,41 @@ KAGGLE_CLI_INPUT_SCHEMA: dict[str, Any] = {
 
 
 def _canonical_profile(profile: str) -> str:
-    value = PROFILE_ALIASES.get(profile.strip().lower())
-    if value is None:
-        raise KaggleCLIError("unknown_profile", f"Unknown Kaggle profile: {profile!r}", status="denied")
-    return value
+    value = profile.strip().lower()
+    if value == "rich":
+        return "richss777"
+    if value in PROFILES:
+        return value
+    raise KaggleCLIError("unknown_profile", f"Unknown Kaggle profile: {profile!r}", status="denied")
+
+
+def _credential_keys(profile: str) -> tuple[str, str, str]:
+    if profile == "richss777":
+        return "KAGGLE_USERNAME", "KAGGLE_KEY", "KAGGLE_API_TOKEN"
+    return "KAGGLE_RKB_USERNAME", "KAGGLE_RKB_KEY", "KAGGLE_RKB_API_TOKEN"
 
 
 def _normalise_legacy_value(value: Any) -> str:
     if not isinstance(value, str):
         return ""
     result = value.strip()
-    # The canonical legacy kaggle.json currently stores JSON-encoded strings
-    # inside JSON strings. Decode at most twice; never include the value in errors.
     for _ in range(2):
-        if len(result) >= 2 and result[0] == result[-1] and result[0] in {"'", '"'}:
-            try:
-                decoded = json.loads(result) if result[0] == '"' else result[1:-1]
-            except (json.JSONDecodeError, TypeError):
-                decoded = result[1:-1]
-            if not isinstance(decoded, str) or decoded == result:
-                break
-            result = decoded.strip()
-        else:
+        if len(result) < 2 or result[0] != result[-1] or result[0] not in {"'", '"'}:
             break
+        try:
+            decoded = json.loads(result) if result[0] == '"' else result[1:-1]
+        except (json.JSONDecodeError, TypeError):
+            decoded = result[1:-1]
+        if not isinstance(decoded, str) or decoded == result:
+            break
+        result = decoded.strip()
     return result
 
 
-def _read_env_file(path: Path, allowed_keys: set[str] | None = None) -> dict[str, str]:
-    values: dict[str, str] = {}
-    allowed = allowed_keys or {"KAGGLE_USERNAME", "KAGGLE_KEY", "KAGGLE_API_TOKEN"}
+def _read_env_file(path: Path, allowed_keys: set[str]) -> dict[str, str]:
     if not path.is_file():
-        return values
+        return {}
+    values: dict[str, str] = {}
     try:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
@@ -130,65 +119,26 @@ def _read_env_file(path: Path, allowed_keys: set[str] | None = None) -> dict[str
         if line.startswith("export "):
             line = line[7:].lstrip()
         name, separator, raw_value = line.partition("=")
-        if not separator or name.strip() not in allowed:
+        name = name.strip()
+        if not separator or name not in allowed_keys:
             continue
         value = raw_value.strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
             value = value[1:-1]
-        values[name.strip()] = value
+        values[name] = value
     return values
 
 
 def _load_credentials(profile: str) -> tuple[str, str, str]:
     canonical = _canonical_profile(profile)
-    config = PROFILE_SOURCES[canonical]
-    path = Path(config["path"])
-    credential_type = "legacy_key"
-    secret = ""
-    try:
-        if config["source"] == "env":
-            username_key = config.get("username_key", "KAGGLE_USERNAME")
-            key_key = config.get("key_key", "KAGGLE_KEY")
-            api_token_key = config.get("api_token_key", "KAGGLE_API_TOKEN")
-            values = _read_env_file(path, {username_key, key_key, api_token_key})
-            username = _normalise_legacy_value(values.get(username_key, ""))
-            api_token = _normalise_legacy_value(values.get(api_token_key, ""))
-            legacy_key = _normalise_legacy_value(values.get(key_key, ""))
-            if api_token:
-                credential_type, secret = "api_token", api_token
-            else:
-                secret = legacy_key
-        elif config["source"] == "json":
-            if not path.is_file():
-                raise KaggleCLIError(
-                    "profile_unavailable",
-                    f"Kaggle profile {canonical!r} is not configured (credential file missing).",
-                    status="unavailable",
-                )
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(data, dict):
-                raise ValueError("credential document is not an object")
-            username = _normalise_legacy_value(data.get("username"))
-            token_path = Path(config.get("api_token_path") or (path.parent / "access_token"))
-            if token_path.is_file():
-                api_token = _normalise_legacy_value(token_path.read_text(encoding="utf-8"))
-            else:
-                api_token = ""
-            if api_token:
-                credential_type, secret = "api_token", api_token
-            else:
-                secret = _normalise_legacy_value(data.get("key"))
-        else:
-            raise KaggleCLIError("profile_config", f"Unsupported source for Kaggle profile {canonical!r}.")
-    except KaggleCLIError:
-        raise
-    except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
-        raise KaggleCLIError(
-            "profile_unavailable",
-            f"Kaggle profile {canonical!r} could not be read.",
-            status="unavailable",
-        ) from None
-
+    username_key, key_key, token_key = _credential_keys(canonical)
+    values = _read_env_file(ENV_FILE, {username_key, key_key, token_key})
+    username = _normalise_legacy_value(values.get(username_key, ""))
+    api_token = _normalise_legacy_value(values.get(token_key, ""))
+    legacy_key = _normalise_legacy_value(values.get(key_key, ""))
+    credential_type, secret = (
+        ("api_token", api_token) if api_token else ("legacy_key", legacy_key)
+    )
     if not username or not secret or not _USERNAME_RE.fullmatch(username):
         raise KaggleCLIError(
             "profile_unavailable",
@@ -206,10 +156,7 @@ def _load_credentials(profile: str) -> tuple[str, str, str]:
 
 def _profile_for_project(project: str) -> str:
     name = project.strip()
-    for prefix, profile in PROJECT_PROFILE_PREFIXES:
-        if name == prefix or name.startswith(prefix + "-"):
-            return profile
-    return DEFAULT_PROFILE
+    return "richss777" if name == "events-bot" or name.startswith("events-bot-") else _DEFAULT_PROFILE
 
 
 def _project_cwd(project: str | None) -> Path:
@@ -238,21 +185,18 @@ def _project_cwd(project: str | None) -> Path:
 
 def get_kaggle_profiles() -> dict[str, Any]:
     profiles: list[dict[str, Any]] = []
-    for profile, config in PROFILE_SOURCES.items():
+    for profile in PROFILES:
         try:
             username, credential_type, _secret = _load_credentials(profile)
-            configured = True
-            identity = username
-            error = None
+            configured, identity, error = True, username, None
         except KaggleCLIError as exc:
-            configured = False
-            identity = None
+            configured, identity = False, None
             error = {"category": exc.category, "message": str(exc)}
         profiles.append({
             "id": profile,
             "username": identity,
-            "aliases": [config["alias"]] if config.get("alias") != profile else [],
-            "source": config["source"],
+            "aliases": ["rich"] if profile == "richss777" else [],
+            "source": "env",
             "credential_type": credential_type if configured else None,
             "configured": configured,
             "error": error,
@@ -260,11 +204,8 @@ def get_kaggle_profiles() -> dict[str, Any]:
     return {
         "status": "ok",
         "profiles": profiles,
-        "project_routing": [
-            {"project_prefix": prefix, "profile": profile}
-            for prefix, profile in PROJECT_PROFILE_PREFIXES
-        ],
-        "default_profile": DEFAULT_PROFILE,
+        "project_routing": [{"project_prefix": "events-bot", "profile": "richss777"}],
+        "default_profile": _DEFAULT_PROFILE,
         "note": "configured means credentials are present; live Kaggle API access is tested by kaggle_cli.",
     }
 
@@ -281,7 +222,8 @@ async def run_kaggle_cli(arguments: dict[str, Any]) -> dict[str, Any]:
             "Kaggle authentication commands are intentionally not exposed; use a configured profile.",
             status="denied",
         )
-    if "profile" in arguments and arguments.get("profile"):
+
+    if arguments.get("profile"):
         selected = _canonical_profile(str(arguments["profile"]))
     elif arguments.get("project"):
         selected = _profile_for_project(str(arguments["project"]))
@@ -305,10 +247,7 @@ async def run_kaggle_cli(arguments: dict[str, Any]) -> dict[str, Any]:
             raise KaggleCLIError("cli_not_found", "Kaggle CLI executable is not installed.", status="unavailable")
         executable = found
 
-    env = os.environ.copy()
-    for name in tuple(env):
-        if name.startswith("KAGGLE_"):
-            env.pop(name, None)
+    env = {name: value for name, value in os.environ.items() if not name.startswith("KAGGLE_")}
     env.update({
         "HOME": str(HOME),
         "PATH": "/home/dev/.local/bin:/usr/local/bin:/usr/bin:/bin",
