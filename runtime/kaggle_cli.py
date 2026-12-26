@@ -20,9 +20,12 @@ PROFILE_SOURCES: dict[str, dict[str, str]] = {
         "alias": "rich",
     },
     "zigomaro": {
-        "source": "json",
-        "path": str(HOME / ".local/share/devcoveer/auth/kaggle/kaggle.json"),
+        "source": "env",
+        "path": str(HOME / ".env"),
         "alias": "zigomaro",
+        "username_key": "KAGGLE_RKB_USERNAME",
+        "key_key": "KAGGLE_RKB_KEY",
+        "api_token_key": "KAGGLE_RKB_API_TOKEN",
     },
 }
 PROFILE_ALIASES = {"rich": "richss777", "richss777": "richss777", "zigomaro": "zigomaro"}
@@ -111,8 +114,9 @@ def _normalise_legacy_value(value: Any) -> str:
     return result
 
 
-def _read_env_file(path: Path) -> dict[str, str]:
+def _read_env_file(path: Path, allowed_keys: set[str] | None = None) -> dict[str, str]:
     values: dict[str, str] = {}
+    allowed = allowed_keys or {"KAGGLE_USERNAME", "KAGGLE_KEY", "KAGGLE_API_TOKEN"}
     if not path.is_file():
         return values
     try:
@@ -126,7 +130,7 @@ def _read_env_file(path: Path) -> dict[str, str]:
         if line.startswith("export "):
             line = line[7:].lstrip()
         name, separator, raw_value = line.partition("=")
-        if not separator or name.strip() not in {"KAGGLE_USERNAME", "KAGGLE_KEY", "KAGGLE_API_TOKEN"}:
+        if not separator or name.strip() not in allowed:
             continue
         value = raw_value.strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
@@ -143,10 +147,13 @@ def _load_credentials(profile: str) -> tuple[str, str, str]:
     secret = ""
     try:
         if config["source"] == "env":
-            values = _read_env_file(path)
-            username = _normalise_legacy_value(values.get("KAGGLE_USERNAME", ""))
-            api_token = _normalise_legacy_value(values.get("KAGGLE_API_TOKEN", ""))
-            legacy_key = _normalise_legacy_value(values.get("KAGGLE_KEY", ""))
+            username_key = config.get("username_key", "KAGGLE_USERNAME")
+            key_key = config.get("key_key", "KAGGLE_KEY")
+            api_token_key = config.get("api_token_key", "KAGGLE_API_TOKEN")
+            values = _read_env_file(path, {username_key, key_key, api_token_key})
+            username = _normalise_legacy_value(values.get(username_key, ""))
+            api_token = _normalise_legacy_value(values.get(api_token_key, ""))
+            legacy_key = _normalise_legacy_value(values.get(key_key, ""))
             if api_token:
                 credential_type, secret = "api_token", api_token
             else:

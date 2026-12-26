@@ -35,6 +35,35 @@ def test_env_profile_reader_does_not_read_other_dotenv_keys(tmp_path: Path) -> N
     assert values == {"KAGGLE_USERNAME": "richss777", "KAGGLE_KEY": "opaque-value"}
 
 
+def test_zigomaro_profile_uses_the_existing_rkb_env_credentials(tmp_path: Path, monkeypatch) -> None:
+    env_path = tmp_path / ".env"
+    env_path.write_text(
+        "\n".join([
+            "KAGGLE_USERNAME=some-other-account",
+            "KAGGLE_KEY=unrelated-key",
+            "KAGGLE_API_TOKEN=unrelated-api-token",
+            "KAGGLE_RKB_USERNAME=zigomaro",
+            "KAGGLE_RKB_KEY=rkb-private-value",
+        ]),
+        encoding="utf-8",
+    )
+    monkeypatch.setitem(
+        kaggle_cli.PROFILE_SOURCES,
+        "zigomaro",
+        {
+            "source": "env",
+            "path": str(env_path),
+            "alias": "zigomaro",
+            "username_key": "KAGGLE_RKB_USERNAME",
+            "key_key": "KAGGLE_RKB_KEY",
+            "api_token_key": "KAGGLE_RKB_API_TOKEN",
+        },
+    )
+    assert kaggle_cli._load_credentials("zigomaro") == (
+        "zigomaro", "legacy_key", "rkb-private-value"
+    )
+
+
 def test_json_profile_reader_normalises_legacy_wrapped_values(tmp_path: Path, monkeypatch) -> None:
     path = tmp_path / "kaggle.json"
     path.write_text(json.dumps({"username": '"zigomaro"', "key": '"opaque-value"'}), encoding="utf-8")
