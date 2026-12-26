@@ -125,6 +125,8 @@ def test_clean_host_builder_materializes_current_tools_and_policy() -> None:
         assert 'name="project_action"' in bridge
         assert 'name="host_action"' in bridge
         assert 'name="consult_model"' in bridge
+        assert 'name="kaggle_profiles"' in bridge
+        assert 'name="kaggle_cli"' in bridge
         assert (out / "model_consult.py").is_file()
         assert 'reason = "adaptive_opencode_default"' in bridge
         assert 'eligible = [m for m in _routing_candidates' in bridge
@@ -197,7 +199,7 @@ def test_clean_host_builder_materializes_current_tools_and_policy() -> None:
         assert '"tools": tools' not in backend
         assert '"title": title[:200]' not in backend
         for name in (
-            "direct_web_context.py", "workspace_selection.py", "direct_probes.py", "direct_actions.py", "direct_probe_disk_forensics.py", "direct_ops2.py", "direct_ops2_host.py", "direct_ops2_worktrees.py", "direct_jobs.py", "direct_job_runner.py", "direct_github_actions.py", "direct_ops_gateway.py", "direct_tool_catalog.py",
+            "direct_web_context.py", "workspace_selection.py", "direct_probes.py", "direct_actions.py", "direct_probe_disk_forensics.py", "direct_ops2.py", "direct_ops2_host.py", "direct_ops2_worktrees.py", "direct_jobs.py", "direct_job_runner.py", "direct_github_actions.py", "direct_ops_gateway.py", "direct_tool_catalog.py", "kaggle_cli.py",
             "direct_probe_config.json", "opencode_backend.py",
             "source_handoff.py", "requirements_guard.py", "reuse_quality.py", "product_delivery.py", "street_story_operator.py", "projects_hub_edge_operator.py", "nvidia_council.py",
         ):
