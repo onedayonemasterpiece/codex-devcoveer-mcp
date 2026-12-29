@@ -216,6 +216,7 @@ def test_handoff_profile_and_commit_push_need_no_agent(tmp_path: Path, monkeypat
     subprocess.check_call(["/usr/bin/git", "init", "-q", "--bare", str(bare)])
     git(work, "remote", "add", "origin", str(bare))
     git(work, "push", "-q", "origin", "main")
+    git(work, "checkout", "--detach", base)
 
     meta = {
         "id": handoff_id,
