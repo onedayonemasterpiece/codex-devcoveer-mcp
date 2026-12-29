@@ -26,10 +26,15 @@ connector schema: project `street-story` (or the canonical repository project),
    `payload={"mode":"create","task_ref":"<exact native thread UUID>"}`.
    `task_ref` must resolve through the native session store and its recorded
    `cwd` must equal the canonical project root; invalid or cross-project
-   references fail before a receipt or worktree is created. This validates the
-   referenced session and project, but is not cryptographic authentication of
-   the MCP caller: always use the current UUID injected by the native bridge,
-   never one copied from a prior task or inferred from a worktree name.
+   references fail before a receipt or worktree is created. Each receipt also
+   binds to the durable DevCoveer `work_id` carried in the `direct_ops_v2`
+   context; `create`, `adopt`, `status` and `finish` require the same work ID.
+   Open one work checkpoint for the task and carry it through every lifecycle
+   call. A different work ID cannot reuse or finish that receipt. The native
+   session store and work ID validate the task/project binding, but do not
+   cryptographically authenticate the MCP caller: always use the current UUID
+   injected by the native bridge, never one copied from a prior task or inferred
+   from a worktree name. Use a stable `request_key` for create retries.
    `create` accepts `task_ref` only. It discovers `origin`'s advertised default
    branch with `git ls-remote --symref origin HEAD`, fetches that branch into its
    remote-tracking ref, verifies the fetched SHA against the remote HEAD, and
@@ -41,8 +46,9 @@ connector schema: project `street-story` (or the canonical repository project),
    The response supplies an isolated worktree path, feature branch, canonical
    target branch and exact base SHA under
    `/home/dev/.codex/worktrees/devcoveer-managed/`; the original checkout and
-   its uncommitted work remain untouched. A retry with the same task UUID reuses
-   only that UUID's exact receipt. `finish` integrates only when the canonical
+   its uncommitted work remain untouched. A retry with the same task UUID and
+   work ID reuses only that exact receipt. Legacy receipts without `owner_work_id`
+   fail closed instead of being adopted as a create result. `finish` integrates only when the canonical
    target branch is checked out and clean; a root left on a feature branch is
    preserved and the finish operation blocks rather than merging into it.
 2. Work and test **inside that worktree**; do not edit another agent's checkout.
@@ -67,13 +73,15 @@ Old unrelated worktrees and active agents are outside this lifecycle.
 When the original checkout is actively modified by another agent, worktree
 integration waits until that checkout is clean rather than overwriting it.
 
-The lifecycle is scoped to an exact native task UUID, with an on-disk receipt
-so interrupted tasks can resume idempotently. Native session existence and the
-session's canonical project `cwd` are checked before lifecycle operations. The
-session store does not expose an authenticated caller identity to Direct Ops,
-so `task_ref` remains a bridge-injected identity assertion, not an authorization
-credential; never infer or reuse it from prior worktree metadata. No new daemon,
-queue, scheduled GC or mandatory per-task approval is introduced.
+The lifecycle is scoped to an exact native task UUID and the existing durable
+DevCoveer `work_id`, with an on-disk receipt so interrupted tasks can resume.
+Native session existence/project `cwd` and the current work ID are checked
+before lifecycle operations. The session store does not expose an authenticated
+caller identity to Direct Ops, so `task_ref` remains a bridge-injected identity
+assertion, not an authorization credential; the work ID is an additional
+cross-operation binding, not a cryptographic token. Legacy receipts without
+that binding fail closed. No new daemon, queue, scheduled GC or mandatory
+per-task approval is introduced.
 
 Configured checkout roots may have a symlinked parent, such as the host's
 `.codex` home alias. Git registration and process-use checks compare physical
