@@ -350,7 +350,8 @@ def managed_worktree(root: Path, project: str, action: dict[str, Any]) -> dict[s
     if mode == "create" and ("expected_branch" in action or "expected_head" in action):
         raise ProbeError(
             "invalid_input",
-            "create accepts task_ref only and uses canonical checkout HEAD; use adopt for an exact existing worktree",
+            "create accepts task_ref only and uses canonical checkout HEAD; "
+            "use adopt for an exact existing worktree",
             status="denied",
         )
     ref = action["task_ref"].lower()
@@ -518,7 +519,7 @@ def policy_prompt(access: str | None, task_ref: str) -> str:
         "existing absolute path>, expected_branch=<exact branch>, expected_head=<SHA>. "
         "Never create a second copy while adopting one. Otherwise use mode=create "
         "with task_ref=<thread ID> ONLY. Create generates its task branch from the "
-        "canonical checkout current HEAD and rejects expected_branch/expected_head; "
+        "canonical checkout's current HEAD and rejects expected_branch/expected_head; "
         "it never checks out an arbitrary branch, commit or PR. "
         "This returns exact worktree path, feature branch and target branch.\n"
         "- Make changes and run tests inside that worktree, without editing the canonical "

@@ -25,7 +25,7 @@ connector schema: project `street-story` (or the canonical repository project),
    Otherwise **create once** with
    `payload={"mode":"create","task_ref":"<exact native thread UUID>"}`.
    `create` accepts `task_ref` only and generates its task branch from the
-   canonical checkout current HEAD. It never checks out a supplied branch,
+   canonical checkout's current HEAD. It never checks out a supplied branch,
    commit or PR; passing either expectation field to `create` is invalid.
    Use `adopt` for an already registered worktree with its exact path,
    branch and HEAD.
