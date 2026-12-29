@@ -132,6 +132,16 @@ def _head(root: Path) -> str:
     return head
 
 
+def _task_owner() -> str:
+    from process_recovery import CONTEXT
+    owner = CONTEXT.get().get("work_id")
+    if not isinstance(owner, str) or re.fullmatch(r"work_[0-9a-f]{24}", owner) is None:
+        raise ProbeError("task_binding_required",
+                         "managed worktrees require a DevCoveer work_id carried through direct_ops_v2",
+                         status="denied")
+    return owner
+
+
 def _verify_native_task(root: Path, ref: str) -> None:
     try:
         session = read_native_thread(ref, detail="summary", include_tools=False)
@@ -254,7 +264,8 @@ def _blocked(record: dict[str, Any], reason: str, **details: Any) -> dict[str, A
                    worktree_preserved=True, **details)
 
 
-def _check_record(record: dict[str, Any], root: Path, worktree: Path, branch: str, ref: str) -> None:
+def _check_record(record: dict[str, Any], root: Path, worktree: Path, branch: str, ref: str,
+                  owner_work_id: str) -> None:
     adopted = record.get("adopted", False)
     if adopted is not True and adopted is not False:
         raise ProbeError("record_denied", "invalid managed adoption receipt", status="denied")
@@ -275,6 +286,7 @@ def _check_record(record: dict[str, Any], root: Path, worktree: Path, branch: st
             or record.get("worktree") != str(worktree)
             or record.get("branch") != branch
             or record.get("task_ref") != ref
+            or record.get("owner_work_id") != owner_work_id
             or not isinstance(record.get("base_sha"), str)
             or SHA_RE.fullmatch(record["base_sha"]) is None
             or not isinstance(record.get("target_branch"), str)
@@ -385,6 +397,7 @@ def managed_worktree(root: Path, project: str, action: dict[str, Any]) -> dict[s
             status="denied",
         )
     ref = action["task_ref"].lower()
+    owner_work_id = _task_owner()
     root = Path(root)
     worktree, marker, branch = _validate(root, project, ref)
     root = root.resolve(strict=True)
@@ -393,7 +406,7 @@ def managed_worktree(root: Path, project: str, action: dict[str, Any]) -> dict[s
     with _guard():
         record = _load(marker)
         if record is not None:
-            _check_record(record, root, worktree, branch, ref)
+            _check_record(record, root, worktree, branch, ref, owner_work_id)
             if record.get("adopted"):
                 worktree = Path(record["worktree"])
                 branch = record["branch"]
@@ -428,6 +441,7 @@ def managed_worktree(root: Path, project: str, action: dict[str, Any]) -> dict[s
                                  status="denied")
             record = {
                 "schema": 1, "repository": str(root), "task_ref": ref,
+                "owner_work_id": owner_work_id,
                 "worktree": str(candidate), "branch": wanted_branch,
                 "target_branch": target_branch, "base_sha": base_sha,
                 "state": "active", "adopted": True,
@@ -457,6 +471,7 @@ def managed_worktree(root: Path, project: str, action: dict[str, Any]) -> dict[s
                 raise ProbeError("branch_occupied", "managed branch already exists", status="denied")
             record = {
                 "schema": 1, "repository": str(root), "task_ref": ref,
+                "owner_work_id": owner_work_id,
                 "worktree": str(worktree), "branch": branch,
                 "target_branch": target, "base_sha": base,
                 "state": "creating", "created_at": int(time.time()),
@@ -540,7 +555,7 @@ def policy_prompt(access: str | None, task_ref: str) -> str:
         return ""
     return (
         "\nPARALLEL WORKTREE LIFECYCLE (owner-approved):\n"
-        f"- Current native thread: {task_ref}. Use this exact UUID only; the server verifies that its native session exists and its recorded cwd is this canonical project. This is session/project validation, not cryptographic caller authentication.\n"
+        f"- Current native thread: {task_ref}. Use this exact UUID only; the server verifies that its native session exists and its recorded cwd is this canonical project. Open one durable work checkpoint and pass its work_id on every direct_ops_v2 lifecycle call; the receipt binds both values.\n"
         "- Call direct_ops_v2 with project=<canonical project>, plane=project_action, "
         "operation=managed_worktree. If a separate Git worktree already exists for "
         "this task, use mode=adopt with task_ref=<thread ID>, worktree=<exact "
