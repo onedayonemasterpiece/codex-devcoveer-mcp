@@ -24,14 +24,27 @@ connector schema: project `street-story` (or the canonical repository project),
 
    Otherwise **create once** with
    `payload={"mode":"create","task_ref":"<exact native thread UUID>"}`.
-   `create` accepts `task_ref` only and generates its task branch from the
-   canonical checkout's current HEAD. It never checks out a supplied branch,
-   commit or PR; passing either expectation field to `create` is invalid.
+   `task_ref` must resolve through the native session store and its recorded
+   `cwd` must equal the canonical project root; invalid or cross-project
+   references fail before a receipt or worktree is created. This validates the
+   referenced session and project, but is not cryptographic authentication of
+   the MCP caller: always use the current UUID injected by the native bridge,
+   never one copied from a prior task or inferred from a worktree name.
+   `create` accepts `task_ref` only. It discovers `origin`'s advertised default
+   branch with `git ls-remote --symref origin HEAD`, fetches that branch into its
+   remote-tracking ref, verifies the fetched SHA against the remote HEAD, and
+   creates from that exact commit. The canonical checkout is not switched or
+   reset. It never checks out a supplied branch, commit or PR; passing either
+   expectation field to `create` is invalid.
    Use `adopt` for an already registered worktree with its exact path,
    branch and HEAD.
-   The response supplies an isolated worktree path and branch under
+   The response supplies an isolated worktree path, feature branch, canonical
+   target branch and exact base SHA under
    `/home/dev/.codex/worktrees/devcoveer-managed/`; the original checkout and
-   its uncommitted work remain untouched. Identical task ID reuses its worktree.
+   its uncommitted work remain untouched. A retry with the same task UUID reuses
+   only that UUID's exact receipt. `finish` integrates only when the canonical
+   target branch is checked out and clean; a root left on a feature branch is
+   preserved and the finish operation blocks rather than merging into it.
 2. Work and test **inside that worktree**; do not edit another agent's checkout.
    Commit the intended, verified changes on the temporary branch.
 3. **Integrate and retire** with `mode=finish`, the same task_ref and
@@ -54,9 +67,13 @@ Old unrelated worktrees and active agents are outside this lifecycle.
 When the original checkout is actively modified by another agent, worktree
 integration waits until that checkout is clean rather than overwriting it.
 
-The lifecycle is scoped to an exact task UUID or dvt task ID, with an on-disk
-receipt so interrupted tasks can resume idempotently. No new daemon, queue,
-scheduled GC or mandatory per-task approval is introduced.
+The lifecycle is scoped to an exact native task UUID, with an on-disk receipt
+so interrupted tasks can resume idempotently. Native session existence and the
+session's canonical project `cwd` are checked before lifecycle operations. The
+session store does not expose an authenticated caller identity to Direct Ops,
+so `task_ref` remains a bridge-injected identity assertion, not an authorization
+credential; never infer or reuse it from prior worktree metadata. No new daemon,
+queue, scheduled GC or mandatory per-task approval is introduced.
 
 Configured checkout roots may have a symlinked parent, such as the host's
 `.codex` home alias. Git registration and process-use checks compare physical
