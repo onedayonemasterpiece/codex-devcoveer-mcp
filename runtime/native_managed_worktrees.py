@@ -347,6 +347,12 @@ def _retire_integrated(
 def managed_worktree(root: Path, project: str, action: dict[str, Any]) -> dict[str, Any]:
     """Create, inspect or integrate-and-retire a task-owned worktree."""
     mode = action["mode"]
+    if mode == "create" and ("expected_branch" in action or "expected_head" in action):
+        raise ProbeError(
+            "invalid_input",
+            "create accepts task_ref only and uses canonical checkout HEAD; use adopt for an exact existing worktree",
+            status="denied",
+        )
     ref = action["task_ref"].lower()
     root = Path(root)
     worktree, marker, branch = _validate(root, project, ref)
@@ -511,7 +517,9 @@ def policy_prompt(access: str | None, task_ref: str) -> str:
         "this task, use mode=adopt with task_ref=<thread ID>, worktree=<exact "
         "existing absolute path>, expected_branch=<exact branch>, expected_head=<SHA>. "
         "Never create a second copy while adopting one. Otherwise use mode=create "
-        "with task_ref=<thread ID>. "
+        "with task_ref=<thread ID> ONLY. Create generates its task branch from the "
+        "canonical checkout current HEAD and rejects expected_branch/expected_head; "
+        "it never checks out an arbitrary branch, commit or PR. "
         "This returns exact worktree path, feature branch and target branch.\n"
         "- Make changes and run tests inside that worktree, without editing the canonical "
         "checkout or other agents' worktrees. Commit only the tested intended changes.\n"
