@@ -555,7 +555,7 @@ def policy_prompt(access: str | None, task_ref: str) -> str:
         return ""
     return (
         "\nPARALLEL WORKTREE LIFECYCLE (owner-approved):\n"
-        f"- Current native thread: {task_ref}. Use this exact UUID only; the server verifies that its native session exists and its recorded cwd is this canonical project. Open one durable work checkpoint and pass its work_id on every direct_ops_v2 lifecycle call; the receipt binds both values.\n"
+        f"- Current native thread: {task_ref}. Use this exact UUID only; the server verifies that its native session exists and its recorded cwd is this canonical project. Open one durable work checkpoint and pass its work_id on every direct_ops_v2 lifecycle call; the receipt binds both values. Supply a stable request_key for create and reuse it after an uncertain result.\n"
         "- Call direct_ops_v2 with project=<canonical project>, plane=project_action, "
         "operation=managed_worktree. If a separate Git worktree already exists for "
         "this task, use mode=adopt with task_ref=<thread ID>, worktree=<exact "
