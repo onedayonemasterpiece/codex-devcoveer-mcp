@@ -984,8 +984,11 @@ async def _handoff_commit_push(root: Path, binding: dict[str, Any], action: dict
     branch_name = current_branch.stdout.decode().strip() if current_branch.exit_code == 0 else ""
 
     if head_sha != base:
-        if branch_name != branch:
+        if branch_name not in ("", branch):
             raise ProbeError("handoff_changed", "handoff HEAD moved unexpectedly", status="denied")
+        descended = await _git(root, "merge-base", "--is-ancestor", base, head_sha, timeout=10)
+        if descended.exit_code != 0:
+            raise ProbeError("handoff_changed", "handoff HEAD is not descended from its exact base", status="denied")
         pushed = await _git(root, "push", remote, f"HEAD:refs/heads/{branch}", timeout=120)
         if pushed.exit_code != 0:
             err, _ = _decode(pushed, "stderr")
@@ -1015,13 +1018,8 @@ async def _handoff_commit_push(root: Path, binding: dict[str, Any], action: dict
         out, _ = _decode(check, "stdout")
         raise ProbeError("patch_check", out[-1200:] or "git diff --cached --check failed", status="denied")
 
-    existing = await _git(root, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}", timeout=10)
-    if existing.exit_code == 0:
-        raise ProbeError("branch_exists", "target branch already exists locally", status="denied")
-    created = await _git(root, "switch", "-c", branch, timeout=20)
-    if created.exit_code != 0:
-        err, _ = _decode(created, "stderr")
-        raise ProbeError("branch_create", err[-1200:] or "could not create branch", exit_code=created.exit_code)
+    if branch_name not in ("", branch):
+        raise ProbeError("handoff_changed", "handoff is attached to a different local branch", status="denied")
 
     committed = await _git(root, "-c", "commit.gpgsign=false", "commit", "-m", message, timeout=60)
     if committed.exit_code != 0:
