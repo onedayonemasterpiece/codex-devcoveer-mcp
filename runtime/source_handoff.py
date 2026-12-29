@@ -96,12 +96,37 @@ def _validate_sha(value: str, pattern: re.Pattern[str], label: str) -> str:
     return normalized
 
 
-def _handoff_id(project_id: str, base_sha: str, patch_sha256: str) -> str:
+def _workspace_key_sha256(workspace_key: str | None) -> str | None:
+    if workspace_key is None:
+        return None
+    if (
+        not isinstance(workspace_key, str)
+        or not workspace_key
+        or len(workspace_key) > 128
+        or not workspace_key.strip()
+        or "\x00" in workspace_key
+    ):
+        raise SourceHandoffError("invalid workspace key")
+    try:
+        raw = workspace_key.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise SourceHandoffError("invalid workspace key") from exc
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _handoff_id(
+    project_id: str,
+    base_sha: str,
+    patch_sha256: str,
+    workspace_key_sha256: str | None = None,
+) -> str:
     if not project_id or "\x00" in project_id:
         raise SourceHandoffError("invalid project id")
-    digest = hashlib.sha256(
-        f"{project_id}\0{base_sha}\0{patch_sha256}".encode("utf-8")
-    ).hexdigest()
+    if workspace_key_sha256 is None:
+        identity = f"{project_id}\0{base_sha}\0{patch_sha256}"
+    else:
+        identity = f"{project_id}\0workspace-key\0{workspace_key_sha256}"
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
     return f"src_{digest[:24]}"
 
 
@@ -497,18 +522,29 @@ def _existing_result(
     project_id: str,
     base_sha: str,
     patch_sha256: str,
+    workspace_key_sha256: str | None,
 ) -> dict[str, Any] | None:
     if not handoff_dir.exists():
         return None
     meta = _read_meta(handoff_dir)
-    expected = {
-        "projectId": project_id,
-        "baseSha": base_sha,
-        "patchSha256": patch_sha256,
-    }
-    for key, value in expected.items():
-        if meta.get(key) != value:
-            raise SourceHandoffError("handoff id collision or metadata mismatch")
+    if workspace_key_sha256 is None:
+        expected = {
+            "projectId": project_id,
+            "baseSha": base_sha,
+            "patchSha256": patch_sha256,
+        }
+        for key, value in expected.items():
+            if meta.get(key) != value:
+                raise SourceHandoffError("handoff id collision or metadata mismatch")
+    else:
+        if meta.get("projectId") != project_id:
+            raise SourceHandoffError("workspace key collision: project identity mismatch")
+        if meta.get("workspaceKeySha256") != workspace_key_sha256:
+            raise SourceHandoffError("workspace key collision: key hash mismatch")
+        if meta.get("baseSha") != base_sha:
+            raise SourceHandoffError("workspace key collision: base SHA mismatch")
+        if meta.get("patchSha256") != patch_sha256:
+            raise SourceHandoffError("workspace key collision: patch SHA mismatch")
     workspace = Path(str(meta.get("worktree", "")))
     expected_workspace = (handoff_dir / "worktree").resolve()
     if workspace.resolve() != expected_workspace or not workspace.is_dir():
@@ -518,8 +554,8 @@ def _existing_result(
         raise SourceHandoffError("existing handoff is not a git worktree")
     if not _same_repository(project_root, workspace):
         raise SourceHandoffError("existing handoff belongs to another repository")
-    if patch_sha256 == EMPTY_PATCH_SHA256:
-        # Never silently reuse an empty handoff once an agent has changed it.
+    if patch_sha256 == EMPTY_PATCH_SHA256 and workspace_key_sha256 is None:
+        # Preserve the legacy base-only reuse guard for callers without an executor key.
         head = _run_git(workspace, ["rev-parse", "HEAD"]).stdout.decode().strip()
         state = _run_git(workspace, ["status", "--porcelain", "--untracked-files=all"]).stdout
         if head != base_sha or state:
@@ -545,14 +581,17 @@ def stage_source_handoff(
     patch_sha256: str,
     *,
     root: str | Path | None = None,
+    workspace_key: str | None = None,
 ) -> dict[str, Any]:
     """Materialize a Git patch in an isolated detached worktree.
 
     `project_root` must already have been resolved by the DevCoveer project resolver;
     it is deliberately not an arbitrary path accepted from the MCP caller. The patch
-    is consumed through stdin and is never written to disk.
+    is consumed through stdin and is never written to disk. A workspace key scopes
+    stable replay to one external executor without being persisted in metadata.
     """
 
+    workspace_key_digest = _workspace_key_sha256(workspace_key)
     project = _project_root(project_root)
     base = _validate_sha(base_sha, SHA1_RE, "base sha")
     expected_patch_sha = _validate_sha(patch_sha256, SHA256_RE, "patch sha256")
@@ -571,7 +610,7 @@ def stage_source_handoff(
         raise SourceHandoffError("base commit is not available in the project repository")
 
     handoff_root = _root(root)
-    handoff_id = _handoff_id(project_id, base, expected_patch_sha)
+    handoff_id = _handoff_id(project_id, base, expected_patch_sha, workspace_key_digest)
     handoff_dir = handoff_root / handoff_id
     workspace = handoff_dir / "worktree"
 
@@ -581,6 +620,7 @@ def stage_source_handoff(
         project_id=project_id,
         base_sha=base,
         patch_sha256=expected_patch_sha,
+        workspace_key_sha256=workspace_key_digest,
     )
     if reused is not None:
         return reused
@@ -647,6 +687,8 @@ def stage_source_handoff(
             "lastUsedAt": now,
             "changedFiles": changed,
         }
+        if workspace_key_digest is not None:
+            meta["workspaceKeySha256"] = workspace_key_digest
         _atomic_json(handoff_dir / "meta.json", meta)
         result = {
             "handoffId": handoff_id,

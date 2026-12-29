@@ -17,7 +17,8 @@ Inputs:
 - `project`: an existing DevCoveer project identifier; never an arbitrary filesystem path;
 - `base_sha`: exact 40-hex Git commit used to produce the patch;
 - `patch`: output equivalent to `git diff --cached --binary <base_sha>`;
-- `patch_sha256`: SHA-256 of the exact UTF-8 patch bytes.
+- `patch_sha256`: SHA-256 of the exact UTF-8 patch bytes;
+- optional `workspace_key`: a non-empty opaque executor correlation key, at most 128 characters.
 
 Bridge behavior:
 
@@ -26,6 +27,10 @@ Bridge behavior:
 3. Return the helper result, including the synthetic project id `handoff:<handoff_id>`.
 
 The helper creates a detached Git worktree at the exact `base_sha`, validates the patch with `git apply --check --index`, applies it through stdin, and stores only a small `meta.json`. The patch itself is never persisted.
+
+When a ChatGPT Task Launcher executor supplies `workspace_key=chatgpt_start.request_id`, the ID is derived from the resolved project identity and the SHA-256 of that key. Only the key hash is stored in metadata. Two different Launcher request IDs therefore receive separate worktrees even for the same base and empty patch. Replaying the same project/key/base/patch returns the same `handoff:<id>` selector without resetting or cleaning edits already made in that workspace; reusing the key with a different base or patch fails closed. Omitting `workspace_key` preserves the legacy project/base/patch deterministic identity and its existing reuse behavior.
+
+For every subsequent Launcher project probe, project action, write or test, pass the returned `handoff:<id>` as the `project` selector. This is separate from `managed_worktree`, which remains bound to a verified native DevCoveer thread with `task_ref` and `work_id`.
 
 ### `cleanup_source_handoff`
 

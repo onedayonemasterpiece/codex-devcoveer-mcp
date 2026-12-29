@@ -168,8 +168,12 @@ def test_capabilities_workspace_guidance_mentions_workspace_digest(monkeypatch, 
         return {}
     monkeypatch.setattr(direct_ops2, "discover_github_remotes", remotes)
     caps = run(direct_ops2.project_capabilities(tmp_path, {}))
-    assert "expected_head" in caps["operator_help"]["workspace"]
-    assert "expected_workspace_digest" in caps["operator_help"]["workspace"]
+    workspace_help = caps["operator_help"]["workspace"]
+    assert "expected_head" in workspace_help
+    assert "expected_workspace_digest" in workspace_help
+    assert "stage_source_handoff(workspace_key=<chatgpt_start.request_id>)" in workspace_help
+    assert "returned handoff:<id>" in workspace_help
+    assert "managed_worktree only with a verified native task_ref and bound work_id" in workspace_help
 
 
 def test_liberal_direct_ops_add_capabilities_without_removing_escape_hatch():
@@ -277,18 +281,27 @@ def test_cache_stable_stage_exact_base_accepts_pinned_empty_payload(monkeypatch,
     digest = hashlib.sha256(b"").hexdigest()
     staged = {}
 
-    def stage(root, project, base, patch, patch_sha256):
+    def stage(root, project, base, patch, patch_sha256, *, workspace_key=None):
         staged.update(root=root, project=project, base=base,
-                      patch=patch, sha=patch_sha256)
+                      patch=patch, sha=patch_sha256, workspace_key=workspace_key)
         return {"handoffId": "src_" + "a" * 24,
                 "baseSha": base, "patchSha256": patch_sha256,
                 "changedFiles": [], "baseOnly": True, "reused": False}
 
     monkeypatch.setattr(actions, "stage_source_handoff", stage)
-    payload = {"base_sha": "b" * 40, "patch": "", "patch_sha256": digest}
+    payload = {"base_sha": "b" * 40, "patch": "", "patch_sha256": digest,
+               "workspace_key": "launcher-request-1"}
     validator = Draft202012Validator(actions.PROJECT_ACTION_INPUT_SCHEMA)
     assert not list(validator.iter_errors({
         "project": "p", "action": {"kind": "stage_source_handoff", **payload},
+    }))
+    assert list(validator.iter_errors({
+        "project": "p", "action": {"kind": "stage_source_handoff",
+            **payload, "workspace_key": " "},
+    }))
+    assert list(validator.iter_errors({
+        "project": "p", "action": {"kind": "stage_source_handoff",
+            **payload, "workspace_key": "x" * 129},
     }))
     assert list(validator.iter_errors({
         "project": "p", "action": {"kind": "stage_source_handoff",
@@ -304,6 +317,7 @@ def test_cache_stable_stage_exact_base_accepts_pinned_empty_payload(monkeypatch,
     assert staged["project"] == "p"
     assert staged["patch"] == ""
     assert staged["sha"] == digest
+    assert staged["workspace_key"] == "launcher-request-1"
     assert staged["root"] == repo.resolve()
 
 
@@ -318,8 +332,10 @@ def test_cache_stable_gateway_maps_stage_exact_base_to_typed_operation(monkeypat
     result = run(gateway.run_direct_ops_v2(
         str(tmp_path), "p", "project_action", "stage_source_handoff",
         {"base_sha": "f" * 40, "patch": "",
-         "patch_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
+         "patch_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+         "workspace_key": "launcher-request-1"},
     ))
     assert result["status"] == "ok"
     assert seen["action"]["kind"] == "stage_source_handoff"
     assert seen["action"]["patch"] == ""
+    assert seen["action"]["workspace_key"] == "launcher-request-1"
