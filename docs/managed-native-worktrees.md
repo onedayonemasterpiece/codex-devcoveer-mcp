@@ -24,6 +24,11 @@ connector schema: project `street-story` (or the canonical repository project),
 
    Otherwise **create once** with
    `payload={"mode":"create","task_ref":"<exact native thread UUID>"}`.
+   `create` accepts `task_ref` only and generates its task branch from the
+   canonical checkout's current HEAD. It never checks out a supplied branch,
+   commit or PR; passing either expectation field to `create` is invalid.
+   Use `adopt` for an already registered worktree with its exact path,
+   branch and HEAD.
    The response supplies an isolated worktree path and branch under
    `/home/dev/.codex/worktrees/devcoveer-managed/`; the original checkout and
    its uncommitted work remain untouched. Identical task ID reuses its worktree.

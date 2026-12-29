@@ -266,6 +266,25 @@ def test_creating_receipt_retries_same_existing_worktree(repo):
     assert len(list(manager.WORKTREE_ROOT.iterdir())) == 1
 
 
+def test_create_rejects_adoption_expectations_before_side_effects(repo):
+    for expectations in (
+        {"expected_branch": "chatgpt/existing"},
+        {"expected_head": "a" * 40},
+    ):
+        with pytest.raises(actions.ProbeError, match="create accepts task_ref only") as exc:
+            perform(repo, "create", **expectations)
+        assert exc.value.category == "invalid_input"
+        assert exc.value.status == "denied"
+        assert not manager.RECORD_ROOT.exists()
+        assert not manager.WORKTREE_ROOT.exists()
+        assert git(repo, "branch", "--list", "chatgpt/devcoveer-*") == ""
+        registered = [
+            line for line in git(repo, "worktree", "list", "--porcelain").splitlines()
+            if line.startswith("worktree ")
+        ]
+        assert registered == [f"worktree {repo}"]
+
+
 def test_secondary_agent_checkout_cannot_spawn_nested_owned_worktree(repo):
     other = repo.parent / "existing-agent"
     git(repo, "worktree", "add", "-b", "existing-agent-branch", str(other), "HEAD")
