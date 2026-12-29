@@ -259,6 +259,67 @@ def test_handoff_profile_and_commit_push_need_no_agent(tmp_path: Path, monkeypat
     assert remote_sha == pushed["commit_sha"]
 
 
+
+def test_handoff_commit_push_when_target_branch_is_checked_out_elsewhere(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    repo = init_repo(tmp_path / "canonical")
+    bare = tmp_path / "remote.git"
+    subprocess.check_call(["/usr/bin/git", "init", "-q", "--bare", str(bare)])
+    git(repo, "remote", "add", "origin", str(bare))
+    git(repo, "push", "-q", "origin", "main")
+    base = git(repo, "rev-parse", "HEAD")
+
+    branch = "chatgpt/shared-target"
+    git(repo, "branch", branch, base)
+    git(repo, "push", "-q", "origin", branch)
+    branch_worktree = tmp_path / "branch-worktree"
+    git(repo, "worktree", "add", str(branch_worktree), branch)
+
+    handoff_id = "src_" + "3" * 24
+    handoff_dir = tmp_path / ".local" / "share" / "openai-codex-mcp" / "handoffs" / handoff_id
+    handoff_dir.mkdir(parents=True)
+    work = handoff_dir / "worktree"
+    git(repo, "worktree", "add", "--detach", str(work), base)
+    meta = {
+        "id": handoff_id,
+        "projectId": "p",
+        "projectRoot": str(repo),
+        "baseSha": base,
+        "patchSha256": "3" * 64,
+        "worktree": str(work.resolve()),
+    }
+    (handoff_dir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    cfg = write_cfg(tmp_path / "cfg.json", work)
+
+    (work / "a.txt").write_text("published from detached handoff\n", encoding="utf-8")
+    git(work, "add", "a.txt")
+    monkeypatch.setattr(da, "_remote_repo", lambda _url: "o/r")
+    action = {
+        "kind": "handoff_commit_push",
+        "remote": "origin",
+        "branch": branch,
+        "commit_message": "Publish detached handoff",
+    }
+
+    pushed = run(da.run_project_action(
+        str(work), f"handoff:{handoff_id}", action, config_path=cfg,
+    ))
+    remote_sha = subprocess.check_output(
+        ["/usr/bin/git", "--git-dir", str(bare), "rev-parse", f"refs/heads/{branch}"],
+        text=True,
+    ).strip()
+    assert pushed["status"] == "ok"
+    assert pushed["commit_sha"] == remote_sha
+    assert pushed["changed_paths"] == ["a.txt"]
+    assert git(branch_worktree, "rev-parse", "HEAD") == base
+
+    replay = run(da.run_project_action(
+        str(work), f"handoff:{handoff_id}", action, config_path=cfg,
+    ))
+    assert replay["status"] == "ok" and replay["reused_commit"] is True
+    assert replay["commit_sha"] == remote_sha
+
+
 def test_restart_service_is_deferred_and_allowlisted(tmp_path: Path, monkeypatch):
     repo = init_repo(tmp_path / "repo")
     cfg = write_cfg(tmp_path / "cfg.json", repo, services={
