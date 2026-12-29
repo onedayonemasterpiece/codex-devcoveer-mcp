@@ -19,12 +19,11 @@ from pathlib import Path
 from typing import Any
 
 from direct_probe_core import ProbeError
+from native_thread_links import read_native_thread
 
 WORKTREE_ROOT = Path("/home/dev/.codex/worktrees/devcoveer-managed")
 RECORD_ROOT = Path.home() / ".local/share/openai-codex-mcp/managed-worktrees"
-THREAD_RE = re.compile(
-    r"^(?:dvt_[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
-)
+THREAD_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 PROJECT_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,80}$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 MAX_ACTIVE_PER_PROJECT = 12
@@ -133,6 +132,47 @@ def _head(root: Path) -> str:
     return head
 
 
+def _task_owner() -> str:
+    from process_recovery import CONTEXT
+    owner = CONTEXT.get().get("work_id")
+    if not isinstance(owner, str) or re.fullmatch(r"work_[0-9a-f]{24}", owner) is None:
+        raise ProbeError("task_binding_required",
+                         "managed worktrees require a DevCoveer work_id carried through direct_ops_v2",
+                         status="denied")
+    return owner
+
+
+def _verify_native_task(root: Path, ref: str) -> None:
+    try:
+        session = read_native_thread(ref, detail="summary", include_tools=False)
+        cwd = session["task"]["cwd"]
+        if session.get("threadId") != ref or Path(cwd).resolve(strict=True) != root:
+            raise ValueError("native session identity or project mismatch")
+    except Exception as exc:
+        raise ProbeError("task_unverified",
+                         "task_ref must resolve to a native thread in this canonical project",
+                         status="denied") from exc
+
+
+def _canonical_base(root: Path) -> tuple[str, str]:
+    remote = _git(root, "ls-remote", "--symref", "origin", "HEAD", timeout=40).stdout
+    branch = next((line.split()[1].removeprefix("refs/heads/") for line in remote.splitlines()
+                   if line.startswith("ref: refs/heads/") and line.endswith("\tHEAD")), None)
+    head = next((line.split()[0].lower() for line in remote.splitlines()
+                 if line.endswith("\tHEAD") and not line.startswith("ref:")), None)
+    if not branch or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}", branch) or not head or SHA_RE.fullmatch(head) is None:
+        raise ProbeError("canonical_base_unavailable", "origin does not expose a valid default branch and HEAD")
+    tracking = f"refs/remotes/origin/{branch}"
+    fetched = _git(root, "fetch", "--no-tags", "origin", f"+refs/heads/{branch}:{tracking}",
+                   check=False, timeout=90)
+    if fetched.returncode != 0:
+        raise ProbeError("canonical_base_fetch_failed", "could not fetch origin's default branch")
+    base = _git(root, "rev-parse", "--verify", f"{tracking}^{{commit}}").stdout.strip().lower()
+    if base != head:
+        raise ProbeError("canonical_base_drift", "origin default branch changed while being fetched")
+    return branch, base
+
+
 def _dirty(root: Path, *, include_ignored: bool = False) -> bool:
     args = ["status", "--porcelain=v1", "-z", "--untracked-files=all"]
     if include_ignored:
@@ -224,7 +264,8 @@ def _blocked(record: dict[str, Any], reason: str, **details: Any) -> dict[str, A
                    worktree_preserved=True, **details)
 
 
-def _check_record(record: dict[str, Any], root: Path, worktree: Path, branch: str, ref: str) -> None:
+def _check_record(record: dict[str, Any], root: Path, worktree: Path, branch: str, ref: str,
+                  owner_work_id: str) -> None:
     adopted = record.get("adopted", False)
     if adopted is not True and adopted is not False:
         raise ProbeError("record_denied", "invalid managed adoption receipt", status="denied")
@@ -245,6 +286,7 @@ def _check_record(record: dict[str, Any], root: Path, worktree: Path, branch: st
             or record.get("worktree") != str(worktree)
             or record.get("branch") != branch
             or record.get("task_ref") != ref
+            or record.get("owner_work_id") != owner_work_id
             or not isinstance(record.get("base_sha"), str)
             or SHA_RE.fullmatch(record["base_sha"]) is None
             or not isinstance(record.get("target_branch"), str)
@@ -355,14 +397,16 @@ def managed_worktree(root: Path, project: str, action: dict[str, Any]) -> dict[s
             status="denied",
         )
     ref = action["task_ref"].lower()
+    owner_work_id = _task_owner()
     root = Path(root)
     worktree, marker, branch = _validate(root, project, ref)
     root = root.resolve(strict=True)
+    _verify_native_task(root, ref)
 
     with _guard():
         record = _load(marker)
         if record is not None:
-            _check_record(record, root, worktree, branch, ref)
+            _check_record(record, root, worktree, branch, ref, owner_work_id)
             if record.get("adopted"):
                 worktree = Path(record["worktree"])
                 branch = record["branch"]
@@ -397,6 +441,7 @@ def managed_worktree(root: Path, project: str, action: dict[str, Any]) -> dict[s
                                  status="denied")
             record = {
                 "schema": 1, "repository": str(root), "task_ref": ref,
+                "owner_work_id": owner_work_id,
                 "worktree": str(candidate), "branch": wanted_branch,
                 "target_branch": target_branch, "base_sha": base_sha,
                 "state": "active", "adopted": True,
@@ -421,14 +466,12 @@ def managed_worktree(root: Path, project: str, action: dict[str, Any]) -> dict[s
                 raise ProbeError("path_occupied", "managed path already exists", status="denied")
             if len(_active(root)) >= MAX_ACTIVE_PER_PROJECT:
                 raise ProbeError("capacity", "too many active managed worktrees for this project", status="denied")
-            target = _branch(root)
-            if not target:
-                raise ProbeError("head_detached", "canonical project must have a named target branch", status="denied")
-            base = _head(root)
+            target, base = _canonical_base(root)
             if _git(root, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}", check=False).returncode == 0:
                 raise ProbeError("branch_occupied", "managed branch already exists", status="denied")
             record = {
                 "schema": 1, "repository": str(root), "task_ref": ref,
+                "owner_work_id": owner_work_id,
                 "worktree": str(worktree), "branch": branch,
                 "target_branch": target, "base_sha": base,
                 "state": "creating", "created_at": int(time.time()),
@@ -512,14 +555,15 @@ def policy_prompt(access: str | None, task_ref: str) -> str:
         return ""
     return (
         "\nPARALLEL WORKTREE LIFECYCLE (owner-approved):\n"
-        f"- Current native thread: {task_ref}. Parallel implementation may use one managed isolated Git worktree.\n"
+        f"- Current native thread: {task_ref}. Use this exact UUID only; the server verifies that its native session exists and its recorded cwd is this canonical project. Open one durable work checkpoint and pass its work_id on every direct_ops_v2 lifecycle call; the receipt binds both values. Supply a stable request_key for create and reuse it after an uncertain result.\n"
         "- Call direct_ops_v2 with project=<canonical project>, plane=project_action, "
         "operation=managed_worktree. If a separate Git worktree already exists for "
         "this task, use mode=adopt with task_ref=<thread ID>, worktree=<exact "
         "existing absolute path>, expected_branch=<exact branch>, expected_head=<SHA>. "
         "Never create a second copy while adopting one. Otherwise use mode=create "
-        "with task_ref=<thread ID> ONLY. Create generates its task branch from the "
-        "canonical checkout's current HEAD and rejects expected_branch/expected_head; "
+        "with task_ref=<thread ID> ONLY. Create resolves origin's advertised default "
+        "branch, fetches its fresh tip without switching the canonical checkout, and "
+        "rejects expected_branch/expected_head; "
         "it never checks out an arbitrary branch, commit or PR. "
         "This returns exact worktree path, feature branch and target branch.\n"
         "- Make changes and run tests inside that worktree, without editing the canonical "
