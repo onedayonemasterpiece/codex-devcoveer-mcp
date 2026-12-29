@@ -145,7 +145,8 @@ _PROJECT_ACTION_SCHEMA: dict[str, Any] = {
         {"type":"object","properties":{"kind":{"const":"stage_source_handoff"},
             "base_sha":{"type":"string","pattern":r"^[0-9a-f]{40}$"},
             "patch":{"type":"string","minLength":0,"maxLength":16777216},
-            "patch_sha256":{"type":"string","pattern":r"^[0-9a-f]{64}$"}},
+            "patch_sha256":{"type":"string","pattern":r"^[0-9a-f]{64}$"},
+            "workspace_key":{"type":"string","minLength":1,"maxLength":128,"pattern":r"(?s).*\S.*"}},
          "required":["kind","base_sha","patch","patch_sha256"],"additionalProperties":False},
         {"type":"object","properties":{"kind":{"const":"source_handoff_gc"},"older_than_seconds":{"type":"integer","minimum":0,"maximum":2592000,"default":0},"limit":{"type":"integer","minimum":1,"maximum":64,"default":16}},"required":["kind"],"additionalProperties":False},
         {"type":"object","properties":{"kind":{"const":"requirements_update"},"content":{"type":"string","minLength":2,"maxLength":65536},"expected_digest":{"type":"string","pattern":r"^[0-9a-f]{64}$"},"reason":{"type":"string","minLength":1,"maxLength":2000},"authorization_ref":{"type":"string","minLength":1,"maxLength":500}},"required":["kind","content","reason","authorization_ref"],"additionalProperties":False},
@@ -1230,6 +1231,7 @@ async def _run_project_action_inner(project_root: str, project_id: str, action: 
         staged = await asyncio.to_thread(
             stage_source_handoff, root, binding_id,
             action["base_sha"], action["patch"], action["patch_sha256"],
+            workspace_key=action.get("workspace_key"),
         )
         return {"status": "ok", "action": kind, **staged}
     if kind == "source_handoff_gc":

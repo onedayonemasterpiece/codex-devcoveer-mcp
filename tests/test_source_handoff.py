@@ -145,6 +145,85 @@ def test_same_input_is_idempotent_and_keeps_existing_workspace(tmp_path: Path) -
     assert (workspace / "opencode-note.txt").read_text() == "keep this\n"
 
 
+def test_launcher_workspace_key_scopes_empty_handoffs_and_replays_dirty_state(tmp_path: Path) -> None:
+    repo, base = make_repo(tmp_path)
+    root = tmp_path / "handoffs"
+    empty_sha = hashlib.sha256(b"").hexdigest()
+
+    first = stage_source_handoff(
+        repo, "example-project", base, "", empty_sha,
+        root=root, workspace_key="launcher-request-A",
+    )
+    second = stage_source_handoff(
+        repo, "example-project", base, "", empty_sha,
+        root=root, workspace_key="launcher-request-B",
+    )
+    assert first["handoffId"] != second["handoffId"]
+    assert first["project"] != second["project"]
+
+    workspace_a = resolve_source_handoff(first["handoffId"], root=root)
+    workspace_b = resolve_source_handoff(second["handoffId"], root=root)
+    assert git(workspace_a, "rev-parse", "HEAD").decode().strip() == base
+    assert git(workspace_b, "rev-parse", "HEAD").decode().strip() == base
+    assert git(workspace_a, "status", "--porcelain", "--untracked-files=all") == b""
+    assert git(workspace_b, "status", "--porcelain", "--untracked-files=all") == b""
+
+    meta = json.loads((root / first["handoffId"] / "meta.json").read_text())
+    assert meta["workspaceKeySha256"] == hashlib.sha256(b"launcher-request-A").hexdigest()
+    assert "workspaceKey" not in meta
+    assert "launcher-request-A" not in json.dumps(meta)
+
+    (workspace_a / "in-progress.txt").write_text("preserve this edit\n", encoding="utf-8")
+    replay = stage_source_handoff(
+        repo, "example-project", base, "", empty_sha,
+        root=root, workspace_key="launcher-request-A",
+    )
+    assert replay["handoffId"] == first["handoffId"]
+    assert replay["project"] == first["project"]
+    assert replay["reused"] is True
+    assert (workspace_a / "in-progress.txt").read_text(encoding="utf-8") == "preserve this edit\n"
+    assert git(workspace_b, "status", "--porcelain", "--untracked-files=all") == b""
+
+    git(repo, "commit", "--allow-empty", "-m", "different base")
+    different_base = git(repo, "rev-parse", "HEAD").decode().strip()
+    with pytest.raises(SourceHandoffError, match="workspace key collision: base SHA mismatch"):
+        stage_source_handoff(
+            repo, "example-project", different_base, "", empty_sha,
+            root=root, workspace_key="launcher-request-A",
+        )
+
+    other_patch = b"different patch bytes"
+    with pytest.raises(SourceHandoffError, match="workspace key collision: patch SHA mismatch"):
+        stage_source_handoff(
+            repo, "example-project", base, other_patch,
+            hashlib.sha256(other_patch).hexdigest(),
+            root=root, workspace_key="launcher-request-A",
+        )
+    assert (workspace_a / "in-progress.txt").read_text(encoding="utf-8") == "preserve this edit\n"
+    assert git(workspace_b, "status", "--porcelain", "--untracked-files=all") == b""
+
+    for invalid_key in ("", "   ", "x" * 129, "\x00"):
+        with pytest.raises(SourceHandoffError, match="invalid workspace key"):
+            stage_source_handoff(
+                repo, "example-project", base, "", empty_sha,
+                root=root, workspace_key=invalid_key,
+            )
+
+
+def test_omitting_workspace_key_preserves_legacy_deterministic_identity(tmp_path: Path) -> None:
+    repo, base = make_repo(tmp_path)
+    root = tmp_path / "handoffs"
+    empty_sha = hashlib.sha256(b"").hexdigest()
+    result = stage_source_handoff(repo, "example-project", base, "", empty_sha, root=root)
+
+    expected = hashlib.sha256(
+        f"example-project\0{base}\0{empty_sha}".encode("utf-8")
+    ).hexdigest()
+    assert result["handoffId"] == f"src_{expected[:24]}"
+    meta = json.loads((root / result["handoffId"] / "meta.json").read_text())
+    assert "workspaceKeySha256" not in meta
+
+
 def test_cleanup_removes_worktree_and_metadata(tmp_path: Path) -> None:
     repo, base = make_repo(tmp_path)
     patch = build_patch(repo, base)
