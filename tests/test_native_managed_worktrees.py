@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib.util
 import os
 import subprocess
@@ -15,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "runtime"))
 import direct_actions as actions
 import native_managed_worktrees as manager
+from process_recovery import CONTEXT
 
 REF_1 = "01a13f72-3423-7170-95c5-bee77e6a870d"
 REF_2 = "01a13f73-3423-7170-95c5-bee77e6a870d"
@@ -36,7 +38,7 @@ def git(root: Path, *args: str, check: bool = True) -> str:
 
 
 @pytest.fixture
-def repo(tmp_path: Path, monkeypatch):
+def repo(tmp_path: Path, monkeypatch, request):
     worktrees = tmp_path / "managed-worktrees"
     metadata = tmp_path / "managed-records"
     monkeypatch.setattr(manager, "WORKTREE_ROOT", worktrees)
@@ -57,13 +59,20 @@ def repo(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(manager, "read_native_thread", lambda ref, **_kwargs: {
         "status": "ok", "threadId": ref, "task": {"cwd": str(root)},
     })
+    token = CONTEXT.set({"work_id": "work_" + hashlib.sha256(REF_1.encode()).hexdigest()[:24]})
+    request.addfinalizer(lambda: CONTEXT.reset(token))
     return root
 
 
 def perform(root: Path, mode: str, ref: str = REF_1, **opts):
-    return manager.managed_worktree(root, root.name,
-                                    {"kind": "managed_worktree", "mode": mode,
-                                     "task_ref": ref, **opts})
+    owner = "work_" + hashlib.sha256(ref.encode()).hexdigest()[:24]
+    token = CONTEXT.set({"work_id": owner})
+    try:
+        return manager.managed_worktree(root, root.name,
+                                        {"kind": "managed_worktree", "mode": mode,
+                                         "task_ref": ref, **opts})
+    finally:
+        CONTEXT.reset(token)
 
 
 def commit_change(worktree: Path, file: str, content: str) -> str:
@@ -136,6 +145,23 @@ def test_create_rejects_unverified_or_cross_project_native_task(repo, monkeypatc
     with pytest.raises(actions.ProbeError, match="native thread in this canonical project"):
         perform(repo, "create")
     assert not manager.WORKTREE_ROOT.exists() or not list(manager.WORKTREE_ROOT.iterdir())
+
+
+
+def test_receipt_cannot_be_reused_from_a_different_work_context(repo):
+    created = perform(repo, "create")
+    worktree = Path(created["worktree"])
+    other_owner = "work_" + "f" * 24
+    token = CONTEXT.set({"work_id": other_owner})
+    try:
+        with pytest.raises(actions.ProbeError, match="ownership mismatch"):
+            manager.managed_worktree(repo, repo.name, {
+                "kind": "managed_worktree", "mode": "create", "task_ref": REF_1,
+            })
+    finally:
+        CONTEXT.reset(token)
+    assert worktree.is_dir()
+    assert git(worktree, "rev-parse", "HEAD") == created["base_sha"]
 
 
 def test_uncommitted_and_untracked_work_is_never_discarded(repo):
