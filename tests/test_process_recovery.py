@@ -10,6 +10,7 @@ import process_support as support
 import direct_ops_gateway as gateway
 import direct_actions as actions
 import direct_probe_core as core
+from source_handoff import SourceHandoffError
 
 
 def run(coro):
@@ -211,10 +212,13 @@ def test_handoff_failure_readback_is_redacted_bounded_and_replay_safe(tmp_path):
     async def scenario():
         token = recovery.CONTEXT.set({"request_key": "handoff:preflight:receipt"})
         try:
-            with pytest.raises(SourceHandoffError) as caught:
+            with pytest.raises(core.ProbeError) as caught:
                 await recovery.recorded_call(
                     str(tmp_path), "fixture", "project_action",
                     {"kind": "stage_source_handoff"}, fail_preflight)
+            assert caught.value.category == "source_handoff"
+            assert caught.value.status == "failed"
+            assert caught.value.recovery_details["phase"] == "preflight"
             with recovery._db() as db:
                 row = db.execute("SELECT operation_id FROM operations").fetchone()
             assert caught.value.operation_id == row["operation_id"]
@@ -289,10 +293,13 @@ def test_unverified_handoff_rollback_stays_unknown_but_disjoint_work_can_continu
     async def scenario():
         token = recovery.CONTEXT.set({"request_key": "handoff:uncertain:receipt"})
         try:
-            with pytest.raises(SourceHandoffError):
+            with pytest.raises(core.ProbeError) as caught:
                 await recovery.recorded_call(
                     str(tmp_path), "fixture", "project_action",
                     {"kind": "stage_source_handoff"}, uncertain)
+            assert caught.value.category == "source_handoff"
+            assert caught.value.status == "outcome_unknown"
+            assert caught.value.recovery_details["phase"] == "rollback"
             snapshot = recovery.process_read(
                 str(tmp_path), "recovery_snapshot", {})
             assert snapshot["safe_to_start_new_side_effect"] is False
@@ -339,6 +346,49 @@ def test_denied_probe_error_without_no_effect_proof_remains_unknown(tmp_path):
             assert record["operation"]["state"] == "outcome_unknown"
         finally:
             recovery.CONTEXT.reset(token)
+
+    run(scenario())
+
+
+def test_source_handoff_error_is_surfaced_with_operation_id_and_recovery_details(tmp_path, monkeypatch):
+    monkeypatch.setattr(recovery, "DB_PATH", tmp_path / "process-recovery.sqlite3")
+    details = {
+        "phase": "cleanup_preflight",
+        "side_effects_started": False,
+        "rollback_verified": True,
+        "collateral_effects_verified": True,
+        "residual_state": {},
+        "outcome": "failed",
+        "next_safe_action": "Preserve the unique handoff and retry cleanup only after it becomes safe.",
+    }
+
+    async def fail_cleanup(*_args, **_kwargs):
+        raise SourceHandoffError("source handoff cleanup refused: unique_changes", recovery_details=details)
+
+    monkeypatch.setattr(actions, "_legacy_run_project_action", fail_cleanup)
+
+    async def scenario():
+        with pytest.raises(core.ProbeError) as caught:
+            await gateway.run_direct_ops_v2(
+                str(tmp_path), "fixture", "project_action", "cleanup_source_handoff",
+                {"handoff_id": "src_" + "c" * 24,
+                 "request_key": "cleanup-unique-handoff"},
+            )
+
+        error = caught.value
+        assert error.category == "source_handoff"
+        assert error.status == "failed"
+        assert error.operation_id.startswith("op_")
+        assert f"operation_id={error.operation_id}" in str(error)
+        assert error.recovery_details["phase"] == "cleanup_preflight"
+        assert error.recovery_details["side_effects_started"] is False
+
+        record = recovery.process_read(
+            str(tmp_path), "operation_get", {"operation_id": error.operation_id}
+        )
+        assert record["operation"]["state"] == "failed"
+        assert record["operation"]["result"]["recovery_details"]["phase"] == "cleanup_preflight"
+        assert record["operation"]["result"]["recovery_details"]["side_effects_started"] is False
 
     run(scenario())
 

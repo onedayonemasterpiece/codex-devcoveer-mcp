@@ -29,6 +29,8 @@ EMPTY_PATCH_SHA256 = hashlib.sha256(b"").hexdigest()
 class SourceHandoffError(RuntimeError):
     """Raised when a source handoff cannot be staged or resolved safely."""
 
+    category = "source_handoff"
+
     def __init__(self, message: str, *, recovery_details: dict[str, Any] | None = None):
         super().__init__(message)
         self.recovery_details = recovery_details

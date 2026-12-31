@@ -326,6 +326,7 @@ def test_standalone_handoff_methods_use_direct_ops_recovery_and_stable_task_key(
     assert "Stable logical Task ID across recurring windows" in builder
     assert '"required": ["project", "handoff_id"]' in builder
     assert builder.count("result = await _run_project_action(project.path, project.canonical, action)") == 2
+    assert builder.count('payload["recoveryDetails"] = recovery') == 2
     assert "_stage_source_handoff" not in builder
     assert "_cleanup_source_handoff" not in builder
 
