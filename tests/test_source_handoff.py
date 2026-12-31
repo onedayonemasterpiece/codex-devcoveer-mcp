@@ -224,21 +224,122 @@ def test_omitting_workspace_key_preserves_legacy_deterministic_identity(tmp_path
     assert "workspaceKeySha256" not in meta
 
 
-def test_cleanup_removes_worktree_and_metadata(tmp_path: Path) -> None:
+def test_cleanup_removes_only_clean_referenced_worktree_without_force(tmp_path: Path, monkeypatch) -> None:
+    import runtime.source_handoff as sh
+
     repo, base = make_repo(tmp_path)
     patch = build_patch(repo, base)
     root = tmp_path / "handoffs"
     result = stage(repo, base, patch, root)
     workspace = resolve_source_handoff(result["handoffId"], root=root)
 
-    removed = cleanup_source_handoff(result["handoffId"], root=root)
+    git(workspace, "config", "user.email", "tests@example.invalid")
+    git(workspace, "config", "user.name", "Source Handoff Tests")
+    git(workspace, "commit", "-m", "accept patch")
+    git(workspace, "branch", "accepted-handoff", "HEAD")
+
+    inventory = list_source_handoffs(repo, root=root)
+    row = next(item for item in inventory["handoffs"] if item["handoffId"] == result["handoffId"])
+    assert row["cleanupSafe"] is True
+
+    original_remove = sh._remove_worktree
+    force_values = []
+
+    def record_remove(project_root: Path, target: Path, *, force: bool = True):
+        force_values.append(force)
+        return original_remove(project_root, target, force=force)
+
+    monkeypatch.setattr(sh, "_remove_worktree", record_remove)
+    removed = cleanup_source_handoff(
+        result["handoffId"], root=root, project_root=repo, project_id="example-project"
+    )
     assert removed == {"handoffId": result["handoffId"], "removed": True}
+    assert force_values == [False]
     assert not workspace.exists()
     assert not (root / result["handoffId"]).exists()
     assert str(workspace) not in git(repo, "worktree", "list", "--porcelain").decode()
 
-    again = cleanup_source_handoff(result["handoffId"], root=root)
+    again = cleanup_source_handoff(
+        result["handoffId"], root=root, project_root=repo, project_id="example-project"
+    )
     assert again["removed"] is False
+
+
+def test_cleanup_refuses_dirty_handoff_and_preserves_unique_changes(tmp_path: Path) -> None:
+    repo, base = make_repo(tmp_path)
+    root = tmp_path / "handoffs"
+    empty_sha = hashlib.sha256(b"").hexdigest()
+    result = stage_source_handoff(repo, "example-project", base, "", empty_sha, root=root)
+    workspace = resolve_source_handoff(result["handoffId"], root=root)
+    note = workspace / "untracked-work.txt"
+    note.write_text("keep this work\n", encoding="utf-8")
+
+    with pytest.raises(SourceHandoffError, match="cleanup refused: unique_changes") as caught:
+        cleanup_source_handoff(result["handoffId"], root=root)
+
+    assert caught.value.recovery_details["phase"] == "cleanup_preflight"
+    assert caught.value.recovery_details["side_effects_started"] is False
+    assert caught.value.recovery_details["outcome"] == "failed"
+    assert note.read_text(encoding="utf-8") == "keep this work\n"
+    assert workspace.is_dir()
+    assert str(workspace) in git(repo, "worktree", "list", "--porcelain").decode()
+
+
+def test_cleanup_refuses_active_handoff(tmp_path: Path, monkeypatch) -> None:
+    import runtime.source_handoff as sh
+
+    repo, base = make_repo(tmp_path)
+    root = tmp_path / "handoffs"
+    empty_sha = hashlib.sha256(b"").hexdigest()
+    result = stage_source_handoff(repo, "example-project", base, "", empty_sha, root=root)
+    workspace = resolve_source_handoff(result["handoffId"], root=root)
+    monkeypatch.setattr(sh, "_process_targets", lambda: ([str(workspace)], True))
+
+    with pytest.raises(SourceHandoffError, match="cleanup refused: active") as caught:
+        cleanup_source_handoff(result["handoffId"], root=root)
+
+    assert caught.value.recovery_details["side_effects_started"] is False
+    assert workspace.is_dir()
+    assert git(workspace, "status", "--porcelain", "--untracked-files=all") == b""
+
+
+def test_cleanup_refuses_when_process_scan_is_incomplete(tmp_path: Path, monkeypatch) -> None:
+    import runtime.source_handoff as sh
+
+    repo, base = make_repo(tmp_path)
+    root = tmp_path / "handoffs"
+    empty_sha = hashlib.sha256(b"").hexdigest()
+    result = stage_source_handoff(repo, "example-project", base, "", empty_sha, root=root)
+    workspace = resolve_source_handoff(result["handoffId"], root=root)
+    monkeypatch.setattr(sh, "_process_targets", lambda: ([], False))
+
+    with pytest.raises(SourceHandoffError, match="cleanup refused: process_scan_incomplete"):
+        cleanup_source_handoff(result["handoffId"], root=root)
+
+    assert workspace.is_dir()
+    assert git(workspace, "status", "--porcelain", "--untracked-files=all") == b""
+
+
+def test_cleanup_refuses_handoff_from_another_project(tmp_path: Path) -> None:
+    owner_root = tmp_path / "owner"
+    other_root = tmp_path / "other"
+    owner_root.mkdir()
+    other_root.mkdir()
+    owner_repo, base = make_repo(owner_root)
+    other_repo, _ = make_repo(other_root)
+    root = tmp_path / "handoffs"
+    empty_sha = hashlib.sha256(b"").hexdigest()
+    result = stage_source_handoff(owner_repo, "owner-project", base, "", empty_sha, root=root)
+    workspace = resolve_source_handoff(result["handoffId"], root=root)
+
+    with pytest.raises(SourceHandoffError, match="belongs to a different project or repository") as caught:
+        cleanup_source_handoff(
+            result["handoffId"], root=root, project_root=other_repo, project_id="other-project"
+        )
+
+    assert caught.value.recovery_details["side_effects_started"] is False
+    assert workspace.is_dir()
+    assert git(workspace, "status", "--porcelain", "--untracked-files=all") == b""
 
 
 def test_invalid_handoff_id_is_rejected(tmp_path: Path) -> None:
@@ -306,7 +407,15 @@ def test_cleanup_survives_original_staging_worktree_removal(tmp_path: Path) -> N
     workspace = resolve_source_handoff(result["handoffId"], root=root)
     git(repo, "worktree", "remove", "--force", str(linked))
 
-    removed = cleanup_source_handoff(result["handoffId"], root=root)
+    git(workspace, "config", "user.name", "Source Handoff Tests")
+    git(workspace, "config", "user.email", "tests@example.invalid")
+    git(workspace, "commit", "-m", "accept handoff changes")
+    accepted_head = git(workspace, "rev-parse", "HEAD").decode().strip()
+    git(repo, "branch", "accepted-after-source-removal", accepted_head)
+
+    removed = cleanup_source_handoff(
+        result["handoffId"], root=root, project_root=repo, project_id="proj"
+    )
     assert removed["removed"] is True
     assert not workspace.exists()
 
@@ -454,7 +563,12 @@ def test_metadata_directory_removal_failure_is_reported_as_unknown(tmp_path: Pat
     root = tmp_path / "handoffs"
     created = stage(repo, base, patch, root)
     handoff_dir = root / created["handoffId"]
-    workspace = handoff_dir / "worktree"
+    workspace = resolve_source_handoff(created["handoffId"], root=root)
+    git(workspace, "config", "user.name", "Source Handoff Tests")
+    git(workspace, "config", "user.email", "tests@example.invalid")
+    git(workspace, "commit", "-m", "accept handoff changes")
+    accepted_head = git(workspace, "rev-parse", "HEAD").decode().strip()
+    git(repo, "branch", "accepted-before-metadata-failure", accepted_head)
     original_rmdir = Path.rmdir
 
     def fail_handoff_dir(path: Path) -> None:

@@ -98,6 +98,69 @@ def test_action_schemas_are_typed_and_do_not_expose_shell_surface():
     }))
 
 
+def test_stage_source_handoff_uses_task_as_stable_workspace_key(tmp_path: Path, monkeypatch):
+    repo = init_repo(tmp_path / "repo")
+    seen = []
+
+    monkeypatch.setattr(da, "_handoff_binding", lambda _root, project_id: (project_id, False, None))
+
+    async def binding_for_root(_config, binding_id, _root):
+        return binding_id, {}, False
+
+    monkeypatch.setattr(da, "_binding_for_root", binding_for_root)
+    monkeypatch.setattr(da, "_load_config", lambda _path: {})
+
+    def fake_stage(_root, _project_id, base_sha, _patch, _patch_sha, *, workspace_key=None):
+        seen.append(workspace_key)
+        return {"handoffId": "src_" + "a" * 24, "baseSha": base_sha}
+
+    monkeypatch.setattr(da, "stage_source_handoff", fake_stage)
+    cleanup_calls = []
+
+    def fake_cleanup(handoff_id, *, project_root=None, project_id=None):
+        cleanup_calls.append((handoff_id, Path(project_root), project_id))
+        return {"handoffId": handoff_id, "removed": True}
+
+    monkeypatch.setattr(da, "cleanup_source_handoff", fake_cleanup)
+    base_action = {
+        "kind": "stage_source_handoff",
+        "base_sha": "0" * 40,
+        "patch": "",
+        "patch_sha256": hashlib.sha256(b"").hexdigest(),
+    }
+    validator = Draft202012Validator(da.PROJECT_ACTION_INPUT_SCHEMA)
+
+    task_action = {"project": "p", "action": {**base_action, "task": "RKB-MAIN-009",
+                                                "request_key": "attempt-window-a"}}
+    assert list(validator.iter_errors(task_action)) == []
+    result = run(da._run_project_action_inner(str(repo), "p", task_action["action"]))
+    assert result["status"] == "ok"
+    assert seen == ["RKB-MAIN-009"]
+
+    legacy_action = {**base_action, "workspace_key": "legacy-request-key"}
+    result = run(da._run_project_action_inner(str(repo), "p", legacy_action))
+    assert result["status"] == "ok"
+    assert seen == ["RKB-MAIN-009", "legacy-request-key"]
+
+    handoff_id = "src_" + "b" * 24
+    cleanup_action = {
+        "project": "p",
+        "action": {"kind": "cleanup_source_handoff", "handoff_id": handoff_id,
+                    "request_key": "cleanup-attempt-a"},
+    }
+    assert list(validator.iter_errors(cleanup_action)) == []
+    cleanup_result = run(da._run_project_action_inner(str(repo), "p", cleanup_action["action"]))
+    assert cleanup_result == {
+        "status": "ok", "action": "cleanup_source_handoff",
+        "handoffId": handoff_id, "removed": True,
+    }
+    assert cleanup_calls == [(handoff_id, repo.resolve(), "p")]
+
+    conflicting_action = {**base_action, "task": "stable-task", "workspace_key": "different-key"}
+    with pytest.raises(da.ProbeError, match="must match when both are supplied"):
+        run(da._run_project_action_inner(str(repo), "p", conflicting_action))
+
+
 def test_run_tool_is_project_scoped_and_has_fixed_executable(tmp_path: Path, monkeypatch):
     repo = init_repo(tmp_path / "repo")
     cfg = write_cfg(tmp_path / "cfg.json", repo)

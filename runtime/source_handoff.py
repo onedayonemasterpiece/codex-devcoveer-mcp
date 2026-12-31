@@ -509,11 +509,17 @@ def _reject_gitlinks(workspace: Path, base_sha: str) -> None:
         raise SourceHandoffError("submodule/gitlink changes are not supported by source handoff")
 
 
-def _remove_worktree(project_root: Path, workspace: Path) -> dict[str, Any]:
-    """Attempt removal of one exact worktree and verify both disk and Git state."""
+def _remove_worktree(
+    project_root: Path, workspace: Path, *, force: bool = True
+) -> dict[str, Any]:
+    """Remove one exact worktree and verify both disk and Git state."""
+    args = ["worktree", "remove"]
+    if force:
+        args.append("--force")
+    args.append(str(workspace))
     removal = _run_git(
         project_root,
-        ["worktree", "remove", "--force", str(workspace)],
+        args,
         timeout=60,
         check=False,
     )
@@ -879,10 +885,25 @@ def cleanup_source_handoff(
     handoff_id: str,
     *,
     root: str | Path | None = None,
+    project_root: str | Path | None = None,
+    project_id: str | None = None,
 ) -> dict[str, Any]:
-    """Remove one managed handoff worktree and its small metadata directory."""
+    """Remove one proven-safe handoff, scoped to its owning project when supplied."""
     if HANDOFF_ID_RE.fullmatch(handoff_id) is None:
         raise SourceHandoffError("invalid source handoff id")
+    if (project_root is None) != (project_id is None):
+        raise SourceHandoffError(
+            "project_root and project_id must be supplied together",
+            recovery_details={
+                "phase": "cleanup_preflight",
+                "side_effects_started": False,
+                "rollback_verified": True,
+                "collateral_effects_verified": True,
+                "residual_state": {},
+                "outcome": "failed",
+                "next_safe_action": "Supply the canonical owning project and its project ID; no files were changed.",
+            },
+        )
     handoff_root = _root(root)
     handoff_dir = handoff_root / handoff_id
     if not handoff_dir.exists():
@@ -891,11 +912,60 @@ def cleanup_source_handoff(
     if meta.get("id") != handoff_id:
         raise SourceHandoffError("source handoff metadata id mismatch")
     workspace = Path(str(meta.get("worktree", "")))
-    project = _cleanup_project(meta, workspace)
+    metadata_project = _cleanup_project(meta, workspace)
+    if project_root is not None:
+        requested_project = _project_root(project_root)
+        if meta.get("projectId") != project_id or not _same_repository(requested_project, metadata_project):
+            raise SourceHandoffError(
+                "source handoff belongs to a different project or repository",
+                recovery_details={
+                    "phase": "cleanup_preflight",
+                    "side_effects_started": False,
+                    "rollback_verified": True,
+                    "collateral_effects_verified": True,
+                    "residual_state": {},
+                    "outcome": "failed",
+                    "next_safe_action": "Use the exact owning project for this handoff; no files were changed.",
+                },
+            )
+        project = requested_project
+    else:
+        project = metadata_project
     expected_workspace = (handoff_dir / "worktree").resolve()
     if workspace.resolve() != expected_workspace:
         raise SourceHandoffError("source handoff worktree path is unsafe")
-    removal = _remove_worktree(project, workspace)
+
+    inventory = list_source_handoffs(
+        project, root=handoff_root, limit=100, safe_only=False
+    )
+    handoff_row = next(
+        (row for row in inventory["handoffs"] if row.get("handoffId") == handoff_id),
+        None,
+    )
+    reason = None
+    if not inventory.get("processScanComplete"):
+        reason = "process_scan_incomplete"
+    elif handoff_row is None:
+        reason = "handoff_not_in_complete_inventory"
+    elif not handoff_row.get("cleanupSafe"):
+        reason = str(handoff_row.get("cleanupReason") or "cleanup_not_safe")
+    if reason is not None:
+        raise SourceHandoffError(
+            f"source handoff cleanup refused: {reason}",
+            recovery_details={
+                "phase": "cleanup_preflight",
+                "side_effects_started": False,
+                "rollback_verified": True,
+                "collateral_effects_verified": True,
+                "residual_state": {},
+                "outcome": "failed",
+                "next_safe_action": "No files were changed. Resume or preserve this handoff; retry cleanup only after its exact inventory row reports cleanupSafe=true.",
+            },
+        )
+
+    # The inventory is the preflight; Git's non-forced removal is the final
+    # guard against a file becoming dirty between inspection and deletion.
+    removal = _remove_worktree(project, workspace, force=False)
     if not removal.get("rollback_verified"):
         raise SourceHandoffError(
             "source handoff worktree removal could not be verified",

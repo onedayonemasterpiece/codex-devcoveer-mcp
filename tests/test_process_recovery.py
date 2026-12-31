@@ -211,12 +211,13 @@ def test_handoff_failure_readback_is_redacted_bounded_and_replay_safe(tmp_path):
     async def scenario():
         token = recovery.CONTEXT.set({"request_key": "handoff:preflight:receipt"})
         try:
-            with pytest.raises(SourceHandoffError):
+            with pytest.raises(SourceHandoffError) as caught:
                 await recovery.recorded_call(
                     str(tmp_path), "fixture", "project_action",
                     {"kind": "stage_source_handoff"}, fail_preflight)
             with recovery._db() as db:
                 row = db.execute("SELECT operation_id FROM operations").fetchone()
+            assert caught.value.operation_id == row["operation_id"]
             observed = recovery.process_read(
                 str(tmp_path), "operation_get", {"operation_id": row["operation_id"]})
             record = observed["operation"]
@@ -326,12 +327,13 @@ def test_denied_probe_error_without_no_effect_proof_remains_unknown(tmp_path):
     async def scenario():
         token = recovery.CONTEXT.set({"request_key": "handoff:unproven-denial"})
         try:
-            with pytest.raises(core.ProbeError):
+            with pytest.raises(core.ProbeError) as caught:
                 await recovery.recorded_call(
                     str(tmp_path), "fixture", "project_action",
                     {"kind": "stage_source_handoff"}, denied_after_dispatch)
             with recovery._db() as db:
                 row = db.execute("SELECT operation_id FROM operations").fetchone()
+            assert caught.value.operation_id == row["operation_id"]
             record = recovery.process_read(
                 str(tmp_path), "operation_get", {"operation_id": row["operation_id"]})
             assert record["operation"]["state"] == "outcome_unknown"

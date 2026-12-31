@@ -1640,9 +1640,7 @@ from direct_actions import (
 )
 from source_handoff import (
     SourceHandoffError,
-    cleanup_source_handoff as _cleanup_source_handoff,
     resolve_source_handoff as _resolve_source_handoff,
-    stage_source_handoff as _stage_source_handoff,
 )
 from requirements_guard import requirements_prompt as _requirements_prompt
 from reuse_quality import reuse_prompt as _reuse_prompt
@@ -1746,6 +1744,16 @@ STAGE_SOURCE_HANDOFF_INPUT_SCHEMA: dict[str, Any] = {
             "type": "string", "pattern": r"^[0-9a-f]{64}$",
             "description": "Exact SHA-256 of the UTF-8 patch bytes.",
         },
+        "task": {
+            "type": "string", "minLength": 1, "maxLength": 128,
+            "pattern": r"(?s).*\S.*",
+            "description": "Stable logical Task ID across recurring windows. Do not use the per-window request ID here.",
+        },
+        "request_key": {
+            "type": "string", "minLength": 1, "maxLength": 128,
+            "pattern": r"^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+            "description": "Stable identity of this staging operation for recovery/readback; distinct from the stable task key.",
+        },
     },
     "required": ["project", "base_sha", "patch", "patch_sha256"],
     "additionalProperties": False,
@@ -1753,9 +1761,17 @@ STAGE_SOURCE_HANDOFF_INPUT_SCHEMA: dict[str, Any] = {
 CLEANUP_SOURCE_HANDOFF_INPUT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
+        "project": {
+            "type": "string", "minLength": 1, "maxLength": 128,
+            "description": "Canonical DevCoveer project owning this handoff; used for the durable recovery receipt.",
+        },
         "handoff_id": {"type": "string", "pattern": r"^src_[0-9a-f]{24}$"},
+        "request_key": {
+            "type": "string", "minLength": 1, "maxLength": 128,
+            "pattern": r"^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+        },
     },
-    "required": ["handoff_id"],
+    "required": ["project", "handoff_id"],
     "additionalProperties": False,
 }
 _STREET_STORY_OPERATOR: StreetStoryOperator | None = None
@@ -2500,24 +2516,53 @@ STREET_STORY_DEPLOYMENT_RECEIPT_INPUT_SCHEMA: dict[str, Any] = {
 
         if name == "stage_source_handoff":
             assert project is not None
+            action = {
+                "kind": "stage_source_handoff",
+                "base_sha": arguments["base_sha"],
+                "patch": arguments["patch"],
+                "patch_sha256": arguments["patch_sha256"],
+            }
+            for key in ("task", "request_key"):
+                if key in arguments:
+                    action[key] = arguments[key]
             try:
-                return _tool_result(_stage_source_handoff(
-                    project_root=project.path,
-                    project_id=project.canonical,
-                    base_sha=arguments["base_sha"],
-                    patch=arguments["patch"],
-                    patch_sha256=arguments["patch_sha256"],
-                ))
-            except SourceHandoffError as exc:
-                return _tool_result({"status": "failed",
-                    "errorCategory": "source_handoff", "content": str(exc)}, error=True)
+                result = await _run_project_action(project.path, project.canonical, action)
+                return _tool_result(result, error=result.get("status") not in {"ok", "scheduled"})
+            except Exception as exc:
+                recovery = getattr(exc, "recovery_details", None)
+                payload = {
+                    "status": getattr(exc, "status", None)
+                    or (recovery.get("outcome") if isinstance(recovery, dict) else None)
+                    or "outcome_unknown",
+                    "errorCategory": getattr(exc, "category", "source_handoff"),
+                    "content": str(exc),
+                }
+                operation_id = getattr(exc, "operation_id", None)
+                if operation_id:
+                    payload["operationId"] = operation_id
+                return _tool_result(payload, error=True)
 
         if name == "cleanup_source_handoff":
+            assert project is not None
+            action = {"kind": "cleanup_source_handoff", "handoff_id": arguments["handoff_id"]}
+            if "request_key" in arguments:
+                action["request_key"] = arguments["request_key"]
             try:
-                return _tool_result(_cleanup_source_handoff(arguments["handoff_id"]))
-            except SourceHandoffError as exc:
-                return _tool_result({"status": "failed",
-                    "errorCategory": "source_handoff", "content": str(exc)}, error=True)
+                result = await _run_project_action(project.path, project.canonical, action)
+                return _tool_result(result, error=result.get("status") not in {"ok", "scheduled"})
+            except Exception as exc:
+                recovery = getattr(exc, "recovery_details", None)
+                payload = {
+                    "status": getattr(exc, "status", None)
+                    or (recovery.get("outcome") if isinstance(recovery, dict) else None)
+                    or "outcome_unknown",
+                    "errorCategory": getattr(exc, "category", "source_handoff"),
+                    "content": str(exc),
+                }
+                operation_id = getattr(exc, "operation_id", None)
+                if operation_id:
+                    payload["operationId"] = operation_id
+                return _tool_result(payload, error=True)
 
         if name == "street_story_materialize_release":
             try:
