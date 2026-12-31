@@ -187,6 +187,174 @@ def test_gateway_schema_exposes_recovery_without_new_top_level_tool():
     assert 'expected_head' in mutation and 'expected_workspace_digest' in mutation
 
 
+
+def test_handoff_failure_readback_is_redacted_bounded_and_replay_safe(tmp_path):
+    from runtime.source_handoff import SourceHandoffError
+
+    calls = []
+
+    async def fail_preflight():
+        calls.append("called")
+        raise SourceHandoffError(
+            "remote rejected secret=supersecret ghp_1234567890123456",
+            recovery_details={
+                "phase": "preflight",
+                "side_effects_started": False,
+                "rollback_verified": True,
+                "collateral_effects_verified": True,
+                "residual_state": {},
+                "outcome": "failed",
+                "next_safe_action": "A new request may be considered.",
+            },
+        )
+
+    async def scenario():
+        token = recovery.CONTEXT.set({"request_key": "handoff:preflight:receipt"})
+        try:
+            with pytest.raises(SourceHandoffError):
+                await recovery.recorded_call(
+                    str(tmp_path), "fixture", "project_action",
+                    {"kind": "stage_source_handoff"}, fail_preflight)
+            with recovery._db() as db:
+                row = db.execute("SELECT operation_id FROM operations").fetchone()
+            observed = recovery.process_read(
+                str(tmp_path), "operation_get", {"operation_id": row["operation_id"]})
+            record = observed["operation"]
+            assert record["state"] == "failed"
+            detail = record["result"]["error_detail"]
+            assert "supersecret" not in detail
+            assert "ghp_1234567890123456" not in detail
+            assert len(detail) <= 1200
+            assert record["result"]["recovery_details"]["phase"] == "preflight"
+            replay = await recovery.recorded_call(
+                str(tmp_path), "fixture", "project_action",
+                {"kind": "stage_source_handoff"}, fail_preflight)
+            assert replay["status"] == "failed"
+            assert replay["replayed"] is True
+            assert replay["executed_again"] is False
+        finally:
+            recovery.CONTEXT.reset(token)
+
+    run(scenario())
+    assert calls == ["called"]
+
+
+def test_error_diagnostics_redacts_absolute_paths_in_text_and_recovery_metadata():
+    from runtime.source_handoff import SourceHandoffError
+
+    exc = SourceHandoffError(
+        "failed for /home/dev/private/handoffs/src_abc/worktree and C:\\Users\\alice\\secrets\\token.txt",
+        recovery_details={
+            "phase": "rollback",
+            "side_effects_started": True,
+            "rollback_verified": False,
+            "collateral_effects_verified": False,
+            "residual_state": {"worktree": "/home/dev/private/handoffs/src_abc/worktree"},
+            "outcome": "outcome_unknown",
+        },
+    )
+    detail, safe = recovery._error_diagnostics(exc)
+    assert "/home/dev/private" not in detail
+    assert "C:\\Users\\alice" not in detail
+    assert "<path>" in detail
+    assert "/home/dev/private" not in json.dumps(safe)
+    assert "<path>" in json.dumps(safe)
+
+
+def test_unverified_handoff_rollback_stays_unknown_but_disjoint_work_can_continue(tmp_path):
+    from runtime.source_handoff import SourceHandoffError
+
+    calls = []
+
+    async def uncertain():
+        calls.append("uncertain")
+        raise SourceHandoffError(
+            "worktree removal did not complete",
+            recovery_details={
+                "phase": "rollback",
+                "side_effects_started": True,
+                "rollback_verified": False,
+                "collateral_effects_verified": False,
+                "residual_state": {"workspace_exists": True},
+                "outcome": "outcome_unknown",
+                "next_safe_action": "Inspect the exact residual path.",
+            },
+        )
+
+    async def unrelated():
+        calls.append("unrelated")
+        return {"status": "ok", "path": "independent.txt"}
+
+    async def scenario():
+        token = recovery.CONTEXT.set({"request_key": "handoff:uncertain:receipt"})
+        try:
+            with pytest.raises(SourceHandoffError):
+                await recovery.recorded_call(
+                    str(tmp_path), "fixture", "project_action",
+                    {"kind": "stage_source_handoff"}, uncertain)
+            snapshot = recovery.process_read(
+                str(tmp_path), "recovery_snapshot", {})
+            assert snapshot["safe_to_start_new_side_effect"] is False
+            assert snapshot["safe_to_continue_disjoint_work"] is True
+            assert "potentially overlapping" in snapshot["side_effect_safety_scope"]
+            retry = await recovery.recorded_call(
+                str(tmp_path), "fixture", "project_action",
+                {"kind": "stage_source_handoff"}, uncertain)
+            assert retry["status"] == "outcome_unknown"
+            assert retry["replayed"] is True
+            assert retry["executed_again"] is False
+        finally:
+            recovery.CONTEXT.reset(token)
+
+        token = recovery.CONTEXT.set({"request_key": "handoff:independent:receipt"})
+        try:
+            result = await recovery.recorded_call(
+                str(tmp_path), "fixture", "project_action",
+                {"kind": "write_text", "path": "independent.txt"}, unrelated)
+            assert result["status"] == "ok"
+        finally:
+            recovery.CONTEXT.reset(token)
+
+    run(scenario())
+    assert calls == ["uncertain", "unrelated"]
+
+
+def test_denied_probe_error_without_no_effect_proof_remains_unknown(tmp_path):
+    async def denied_after_dispatch():
+        raise core.ProbeError("denied", "downstream refused after dispatch", status="denied")
+
+    async def scenario():
+        token = recovery.CONTEXT.set({"request_key": "handoff:unproven-denial"})
+        try:
+            with pytest.raises(core.ProbeError):
+                await recovery.recorded_call(
+                    str(tmp_path), "fixture", "project_action",
+                    {"kind": "stage_source_handoff"}, denied_after_dispatch)
+            with recovery._db() as db:
+                row = db.execute("SELECT operation_id FROM operations").fetchone()
+            record = recovery.process_read(
+                str(tmp_path), "operation_get", {"operation_id": row["operation_id"]})
+            assert record["operation"]["state"] == "outcome_unknown"
+        finally:
+            recovery.CONTEXT.reset(token)
+
+    run(scenario())
+
+
+def test_gateway_recovery_and_execution_guidance_is_explicitly_direct():
+    described = gateway.describe_plane("project_action")
+    guidance = described["operator_guidance"]
+    recovery_text = guidance["recovery"]
+    assert "project_probe.recovery_snapshot" in recovery_text
+    assert "{work_id?, limit?}" in recovery_text
+    assert "project_probe.operation_get({operation_id})" in recovery_text
+    assert "project_probe.work_resume({work_id})" in recovery_text
+    assert "never retries" in recovery_text
+    assert "separately verified disjoint targets may continue" in recovery_text
+    assert "direct typed project_probe/project_action" in guidance["escape_hatch"]
+    assert "Do not dispatch OpenCode or native Codex" in guidance["escape_hatch"]
+
+
 def test_gateway_keeps_native_validation_before_mutation(monkeypatch,tmp_path):
     calls=[]
     async def fake(*args,**kwargs):

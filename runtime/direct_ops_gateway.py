@@ -100,7 +100,7 @@ def describe_plane(plane: str, operation: str | None = None) -> dict[str, Any]:
                   "efficiency": "Prefer one semantic typed operation over helper scripts and repeated low-level probes. Batch independent read-only checks into one project_probe/host_probe call. Use durable job_start/job_wait for long work. After a denied call, lost reply, timeout, or safety interruption, call recovery_snapshot before another mutation; safety_trace is advisory-only and never blocks execution.",
                   "artifacts": "Use artifact_fetch for arbitrary HTTPS project artifacts with bounded streaming, optional SHA-256 verification and provenance instead of ad-hoc shell/Python download code.",
                   "paths": "path is project-root-relative even with cwd. Web tests may pass nonsecret CHECK_BASE and CHECK_OUTPUT through env. Prefer configured secret bindings/config_presence over broad .env discovery; explicit secret workflows remain separate and are not disabled by Direct Ops.",
-                  "escape_hatch": "Typed operations are preferred semantic fast paths, not a capability boundary. direct_ops_v2 is the primary cache-resistant execution surface in long-lived ChatGPT windows; project_action/host_action remain available typed aliases. If a legitimate operation is absent from the typed surface, start_task remains available for full-power reasoning and unforeseen operations.",
+                  "escape_hatch": "Typed operations remain preferred fast paths, not a capability boundary. For repository implementation work in this owner workflow, use direct typed project_probe/project_action operations and direct run_tool/job_start execution. Do not dispatch OpenCode or native Codex tasks unless the owner explicitly authorizes that execution mode.",
                   "cache_resistant": "Prefer direct_ops_v2 for execution because its envelope is stable across operation-schema changes. A stale top-level project_action/host_action schema must not force an agent or shell workaround; use direct_ops_v2 operation=describe and then the semantic operation.",
                   "browser": "Interactive DOM/console/network/visual review uses my-browser-bridge; repository browser tests use existing scripts. A binary on disk, HTTP 200 or a successful build is not UI acceptance.",
                   "observability": "For runtime failures, production regressions and incident work, inspect registered logs with host_probe logs/log_search and health/service state before concluding root cause. Prefer targeted time-bounded log_search over broad shell grep. Registered runtime Git roots expose root_git_state and root_git_sync_exact for exact release readback/sync without removing the shell escape hatch.",
@@ -136,9 +136,14 @@ def describe_plane(plane: str, operation: str | None = None) -> dict[str, Any]:
         result["payload_schema"]["properties"]["execution_mode"] = {"enum":["auto","sync","job"], "default":"auto",
             "description":"auto routes declared timeouts over 30s to the existing durable job runner; sync preserves legacy behavior."}
     result["operator_guidance"]["recovery"] = (
-        "For multi-step work, work_open once and carry work_id. Use stable request_key for mutations; "
-        "after a lost response or safety interruption use recovery_snapshot, operation_get/work_resume before retrying. Long commands use job_start then job_wait. "
-        "Never treat a lost response as proof that a side effect did not happen.")
+        "For multi-step work, work_open once in the exact physical checkout and carry its work_id. "
+        "After a lost response or interruption, call project_probe.recovery_snapshot with payload {work_id?, limit?}; "
+        "it accepts no operation_id and never retries a side effect. Then read each uncertain operation with "
+        "project_probe.operation_get({operation_id}) and restore the saved checkpoint with "
+        "project_probe.work_resume({work_id}). Reconcile an unknown side effect before repeating that same effect. "
+        "safe_to_start_new_side_effect=false is not a project-wide work lock: read-only checks and separately verified "
+        "disjoint targets may continue under their own guards; do not touch resources that could be residual state. "
+        "Long direct commands use job_start then job_wait.")
     if operation is None or operation in {"work_open", "work_checkpoint", "work_resume"}:
         result["deliveryPolicy"] = {
             "version": DELIVERY_POLICY_VERSION,

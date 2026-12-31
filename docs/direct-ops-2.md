@@ -150,7 +150,11 @@ native Codex, or other escape hatch.
 
 Safety-friction diagnostics are advisory rather than admission controls:
 - safety_trace summarizes retained Direct Ops receipts for mutation bursts, retry-after-denial, helper-script churn and polling bursts; it never blocks an operation.
-- recovery_snapshot reads saved work/operation/job state after a disconnect or platform interruption and proposes readback operations; it never repeats a side effect automatically.
+- recovery_snapshot is a read-only operation on the project_probe plane, not project_action.
+  Its payload is {work_id?, limit?}; do not pass an operation_id to it.
+  For each uncertain operation, follow operation_get({operation_id}) for readback,
+  then use work_resume({work_id}) to restore the saved work checkpoint.
+  It never retries or reconciles a side effect automatically. `safe_to_start_new_side_effect=false` is a conservative replay/overlap warning, not a project-wide work lock; the response also sets `safe_to_continue_disjoint_work=true`. Continue read-only checks and separately verified disjoint targets under their own guards, but do not touch resources that could be residual state from an unknown operation.
 - server-side schema failures are reduced to concise field/constraint messages; full live schemas remain inspectable through direct_ops_v2 operation=describe.
 
 

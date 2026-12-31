@@ -29,6 +29,10 @@ EMPTY_PATCH_SHA256 = hashlib.sha256(b"").hexdigest()
 class SourceHandoffError(RuntimeError):
     """Raised when a source handoff cannot be staged or resolved safely."""
 
+    def __init__(self, message: str, *, recovery_details: dict[str, Any] | None = None):
+        super().__init__(message)
+        self.recovery_details = recovery_details
+
 
 def _now() -> int:
     return int(time.time())
@@ -505,14 +509,33 @@ def _reject_gitlinks(workspace: Path, base_sha: str) -> None:
         raise SourceHandoffError("submodule/gitlink changes are not supported by source handoff")
 
 
-def _remove_worktree(project_root: Path, workspace: Path) -> None:
-    _run_git(
+def _remove_worktree(project_root: Path, workspace: Path) -> dict[str, Any]:
+    """Attempt removal of one exact worktree and verify both disk and Git state."""
+    removal = _run_git(
         project_root,
         ["worktree", "remove", "--force", str(workspace)],
         timeout=60,
         check=False,
     )
-    _run_git(project_root, ["worktree", "prune"], timeout=30, check=False)
+    # Inspect the complete worktree registry; do not run a repository-wide
+    # prune here because it could remove unrelated stale worktree metadata.
+    listing = _run_git(project_root, ["worktree", "list", "--porcelain"], timeout=30)
+    expected = os.path.normcase(os.path.abspath(str(workspace)))
+    registered = False
+    for line in listing.stdout.decode("utf-8", errors="replace").splitlines():
+        if line.startswith("worktree "):
+            candidate = os.path.normcase(os.path.abspath(line[len("worktree "):]))
+            if candidate == expected:
+                registered = True
+                break
+    workspace_exists = workspace.exists() or workspace.is_symlink()
+    return {
+        "rollback_verified": not registered and not workspace_exists,
+        "remove_exit_code": removal.returncode,
+        "workspace_exists": workspace_exists,
+        "worktree_registered": registered,
+        "worktree": f"{workspace.parent.name}/{workspace.name}",
+    }
 
 
 def _existing_result(
@@ -591,63 +614,101 @@ def stage_source_handoff(
     stable replay to one external executor without being persisted in metadata.
     """
 
-    workspace_key_digest = _workspace_key_sha256(workspace_key)
-    project = _project_root(project_root)
-    base = _validate_sha(base_sha, SHA1_RE, "base sha")
-    expected_patch_sha = _validate_sha(patch_sha256, SHA256_RE, "patch sha256")
-    patch_bytes = _patch_bytes(patch)
-    actual_patch_sha = hashlib.sha256(patch_bytes).hexdigest()
-    if actual_patch_sha != expected_patch_sha:
-        raise SourceHandoffError("patch sha256 mismatch")
-    if patch_bytes and patch_touches_requirements(patch_bytes):
-        raise SourceHandoffError(
-            "requirements contract changes are not accepted through Source Handoff; "
-            "use requirements_update after explicit user requirement-change intent"
-        )
+    try:
+        workspace_key_digest = _workspace_key_sha256(workspace_key)
+        project = _project_root(project_root)
+        base = _validate_sha(base_sha, SHA1_RE, "base sha")
+        expected_patch_sha = _validate_sha(patch_sha256, SHA256_RE, "patch sha256")
+        patch_bytes = _patch_bytes(patch)
+        actual_patch_sha = hashlib.sha256(patch_bytes).hexdigest()
+        if actual_patch_sha != expected_patch_sha:
+            raise SourceHandoffError("patch sha256 mismatch")
+        if patch_bytes and patch_touches_requirements(patch_bytes):
+            raise SourceHandoffError(
+                "requirements contract changes are not accepted through Source Handoff; "
+                "use requirements_update after explicit user requirement-change intent"
+            )
 
-    exists = _run_git(project, ["cat-file", "-e", f"{base}^{{commit}}"], check=False)
-    if exists.returncode != 0:
-        raise SourceHandoffError("base commit is not available in the project repository")
+        exists = _run_git(project, ["cat-file", "-e", f"{base}^{{commit}}"], check=False)
+        if exists.returncode != 0:
+            raise SourceHandoffError("base commit is not available in the project repository")
+    except SourceHandoffError as exc:
+        exc.recovery_details = {
+            "phase": "preflight",
+            "side_effects_started": False,
+            "rollback_verified": True,
+            "collateral_effects_verified": True,
+            "residual_state": {},
+            "outcome": "failed",
+        }
+        raise
 
     handoff_root = _root(root)
     handoff_id = _handoff_id(project_id, base, expected_patch_sha, workspace_key_digest)
     handoff_dir = handoff_root / handoff_id
     workspace = handoff_dir / "worktree"
 
-    reused = _existing_result(
-        handoff_dir,
-        project_root=project,
-        project_id=project_id,
-        base_sha=base,
-        patch_sha256=expected_patch_sha,
-        workspace_key_sha256=workspace_key_digest,
-    )
+    try:
+        reused = _existing_result(
+            handoff_dir,
+            project_root=project,
+            project_id=project_id,
+            base_sha=base,
+            patch_sha256=expected_patch_sha,
+            workspace_key_sha256=workspace_key_digest,
+        )
+    except SourceHandoffError as exc:
+        # Explicit handoff validation errors occur before lastUsedAt is written.
+        # Filesystem/runtime errors remain unknown because metadata I/O may have
+        # partially succeeded; do not claim a no-effect result without proof.
+        try:
+            setattr(exc, "recovery_details", {
+                "phase": "existing_handoff_validation",
+                "side_effects_started": False,
+                "rollback_verified": True,
+                "collateral_effects_verified": True,
+                "residual_state": {},
+                "outcome": "failed",
+                "next_safe_action": f"Inspect existing handoff {handoff_id}; this invocation created no workspace and changed no existing files.",
+            })
+        except Exception:
+            pass
+        raise
     if reused is not None:
         return reused
 
     auto_cleanup: dict[str, Any] | None = None
-    if len(_managed_handoff_dirs(handoff_root)) >= AUTO_GC_TRIGGER_COUNT:
-        try:
-            auto_cleanup = gc_source_handoffs(
-                project,
-                root=handoff_root,
-                older_than_seconds=AUTO_GC_STALE_SECONDS,
-                max_remove=AUTO_GC_MAX_REMOVE,
-            )
-        except (OSError, SourceHandoffError, TypeError, ValueError):
-            auto_cleanup = {
-                "status": "unavailable",
-                "action": "source_handoff_gc",
-                "removed": [],
-                "complete": False,
-            }
-
     if shutil.disk_usage(handoff_root).free < MIN_FREE_BYTES:
-        raise SourceHandoffError("insufficient free disk space for source handoff")
+        raise SourceHandoffError(
+            "insufficient free disk space for source handoff",
+            recovery_details={
+                "phase": "preflight",
+                "side_effects_started": False,
+                "rollback_verified": True,
+                "collateral_effects_verified": True,
+                "residual_state": {},
+                "outcome": "failed",
+            },
+        )
 
-    handoff_dir.mkdir(mode=0o700)
-    created_worktree = False
+    handoff_dir_created = False
     try:
+        try:
+            handoff_dir.mkdir(mode=0o700)
+        except FileExistsError as exc:
+            raise SourceHandoffError(
+                "handoff identity appeared during staging; existing directory preserved",
+                recovery_details={
+                    "phase": "handoff_identity_collision",
+                    "side_effects_started": False,
+                    "rollback_verified": True,
+                    "collateral_effects_verified": True,
+                    "residual_state": {},
+                    "outcome": "failed",
+                    "next_safe_action": f"Inspect existing handoff {handoff_id}; this invocation did not modify it.",
+                },
+            ) from exc
+        handoff_dir_created = True
         _run_git(project, ["worktree", "add", "--detach", str(workspace), base], timeout=60)
         created_worktree = True
         if patch_bytes:
@@ -699,13 +760,94 @@ def stage_source_handoff(
             "baseOnly": not bool(patch_bytes),
             "reused": False,
         }
+        # Reclaim older safe handoffs only after this handoff is fully staged.
+        # A failed new handoff must never delete unrelated existing workspaces.
+        if len(_managed_handoff_dirs(handoff_root)) >= AUTO_GC_TRIGGER_COUNT:
+            try:
+                auto_cleanup = gc_source_handoffs(
+                    project,
+                    root=handoff_root,
+                    older_than_seconds=AUTO_GC_STALE_SECONDS,
+                    max_remove=AUTO_GC_MAX_REMOVE,
+                )
+            except (OSError, SourceHandoffError, TypeError, ValueError):
+                auto_cleanup = {
+                    "status": "unavailable",
+                    "action": "source_handoff_gc",
+                    "removed": [],
+                    "complete": False,
+                }
         if auto_cleanup is not None:
             result["autoCleanup"] = auto_cleanup
         return result
-    except BaseException:
-        if created_worktree:
-            _remove_worktree(project, workspace)
-        shutil.rmtree(handoff_dir, ignore_errors=True)
+    except BaseException as exc:
+        existing_recovery = getattr(exc, "recovery_details", None)
+        if (
+            isinstance(existing_recovery, dict)
+            and existing_recovery.get("side_effects_started") is False
+            and existing_recovery.get("rollback_verified") is True
+            and existing_recovery.get("collateral_effects_verified") is True
+            and not existing_recovery.get("residual_state")
+        ):
+            raise
+        rollback: dict[str, Any] = {
+            "rollback_verified": not handoff_dir_created,
+            "workspace_exists": workspace.exists() or workspace.is_symlink(),
+            "worktree_registered": False,
+            "worktree": f"{workspace.parent.name}/{workspace.name}",
+        }
+        if handoff_dir_created:
+            try:
+                rollback = _remove_worktree(project, workspace)
+            except BaseException as rollback_error:
+                rollback = {
+                    "rollback_verified": False,
+                    "workspace_exists": workspace.exists() or workspace.is_symlink(),
+                    "worktree_registered": None,
+                    "worktree": f"{workspace.parent.name}/{workspace.name}",
+                    "rollback_error_category": type(rollback_error).__name__,
+                }
+            if rollback.get("rollback_verified"):
+                try:
+                    # Remove only the exact empty directory created by this call.
+                    # Never recursively delete residual or unrecognized data.
+                    handoff_dir.rmdir()
+                except OSError:
+                    pass
+        residual_entries: list[str] = []
+        if handoff_dir.exists():
+            try:
+                residual_entries = sorted(child.name for child in handoff_dir.iterdir())[:32]
+            except OSError:
+                residual_entries = ["<directory_unreadable>"]
+        residual_state = {}
+        if rollback.get("workspace_exists") or rollback.get("worktree_registered") or residual_entries:
+            residual_state = {
+                "worktree": rollback.get("worktree", f"{workspace.parent.name}/{workspace.name}"),
+                "workspace_exists": rollback.get("workspace_exists"),
+                "worktree_registered": rollback.get("worktree_registered"),
+                "handoff_directory_exists": handoff_dir.exists(),
+                "handoff_directory_entries": residual_entries,
+            }
+        rollback_verified = bool(rollback.get("rollback_verified")) and not residual_state
+        details = {
+            "phase": "rollback",
+            "side_effects_started": bool(handoff_dir_created),
+            "rollback_verified": rollback_verified,
+            "collateral_effects_verified": True,
+            "residual_state": residual_state,
+            "rollback": rollback,
+            "outcome": "failed" if rollback_verified else "outcome_unknown",
+            "next_safe_action": (
+                "No residual handoff state remains; a new request may be considered."
+                if rollback_verified else
+                "Inspect the exact residual path and Git worktree registration before any cleanup; preserve all remaining files."
+            ),
+        }
+        try:
+            setattr(exc, "recovery_details", details)
+        except Exception:
+            pass
         raise
 
 
@@ -753,6 +895,59 @@ def cleanup_source_handoff(
     expected_workspace = (handoff_dir / "worktree").resolve()
     if workspace.resolve() != expected_workspace:
         raise SourceHandoffError("source handoff worktree path is unsafe")
-    _remove_worktree(project, workspace)
-    shutil.rmtree(handoff_dir, ignore_errors=False)
+    removal = _remove_worktree(project, workspace)
+    if not removal.get("rollback_verified"):
+        raise SourceHandoffError(
+            "source handoff worktree removal could not be verified",
+            recovery_details={
+                "phase": "cleanup",
+                "side_effects_started": True,
+                "rollback_verified": False,
+                "collateral_effects_verified": False,
+                "residual_state": removal,
+                "outcome": "outcome_unknown",
+                "next_safe_action": "Inspect the exact worktree path and Git registration; preserve residual data.",
+            },
+        )
+    entries = {child.name for child in handoff_dir.iterdir()}
+    unexpected = entries - {"meta.json"}
+    if unexpected:
+        raise SourceHandoffError(
+            "source handoff metadata directory contains unrecognized files",
+            recovery_details={
+                "phase": "cleanup",
+                "side_effects_started": True,
+                "rollback_verified": True,
+                "collateral_effects_verified": False,
+                "residual_state": {"handoff_directory": handoff_dir.name, "entries": sorted(unexpected)[:32]},
+                "outcome": "outcome_unknown",
+                "next_safe_action": "Review unrecognized files and remove only explicitly identified generated metadata.",
+            },
+        )
+    try:
+        (handoff_dir / "meta.json").unlink(missing_ok=True)
+        handoff_dir.rmdir()
+    except OSError as exc:
+        try:
+            residual_entries = sorted(child.name for child in handoff_dir.iterdir())[:32]
+        except OSError:
+            residual_entries = ["<directory_unreadable>"]
+        details = {
+            "phase": "cleanup_metadata",
+            "side_effects_started": True,
+            "rollback_verified": True,
+            "collateral_effects_verified": False,
+            "residual_state": {
+                "handoff_directory": handoff_id,
+                "entries": residual_entries,
+                "worktree_removed": True,
+            },
+            "outcome": "outcome_unknown",
+            "next_safe_action": "Inspect the exact handoff metadata directory; remove only known generated metadata after confirming the worktree is absent.",
+        }
+        try:
+            setattr(exc, "recovery_details", details)
+        except Exception:
+            pass
+        raise
     return {"handoffId": handoff_id, "removed": True}

@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 from pathlib import Path
 import secrets
 import sqlite3
@@ -292,13 +293,55 @@ def _finish(oid: str, result: Any, state: str, error_type: str | None = None):
                    (time.time(), state, text, error_type, oid))
 
 
+_POSIX_ABSOLUTE_PATH = re.compile(r"(?<![\\w:/])/(?:[^/\\s\\\"']+/)*[^/\\s\\\"']+")
+_WINDOWS_ABSOLUTE_PATH = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:\\\\(?:[^\\\\\\s\\\"']+\\\\)*[^\\\\\\s\\\"']+")
+
+
+def _redact_diagnostic_value(value: Any) -> Any:
+    """Redact secrets and absolute local paths from durable error diagnostics."""
+    if isinstance(value, str):
+        text, _redacted = _redact_text(value)
+        text = _POSIX_ABSOLUTE_PATH.sub("<path>", text)
+        return _WINDOWS_ABSOLUTE_PATH.sub("<path>", text)
+    if isinstance(value, dict):
+        return {str(key): _redact_diagnostic_value(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_redact_diagnostic_value(item) for item in value]
+    return value
+
+
+def _error_diagnostics(exc: BaseException) -> tuple[str, dict[str, Any] | None]:
+    """Return bounded, redacted failure detail suitable for durable readback."""
+    detail = _redact_diagnostic_value(str(exc))[:1200]
+    raw = getattr(exc, 'recovery_details', None)
+    if not isinstance(raw, dict):
+        return detail, None
+    allowed = {
+        'phase', 'side_effects_started', 'rollback_verified',
+        'collateral_effects_verified', 'residual_state', 'rollback',
+        'outcome', 'next_safe_action',
+    }
+    safe = _redact_diagnostic_value(_safe({key: raw[key] for key in allowed if key in raw}))
+    if len(_json(safe).encode('utf-8')) > 4096:
+        safe = {
+            'phase': safe.get('phase'),
+            'side_effects_started': safe.get('side_effects_started'),
+            'rollback_verified': safe.get('rollback_verified'),
+            'collateral_effects_verified': safe.get('collateral_effects_verified'),
+            'outcome': safe.get('outcome'),
+            'diagnostics_truncated': True,
+        }
+    return detail, safe
+
+
 def _op_public(row, *, include_result=False):
     value = {key: row[key] for key in ('seq', 'operation_id', 'cwd', 'project', 'plane', 'operation',
              'request_key', 'work_id', 'incident_id', 'started', 'finished', 'state', 'error_type')}
     if row['result']:
         result = json.loads(row['result'])
         value['result_summary'] = {key: result[key] for key in (
-            'status', 'exit_code', 'job_id', 'run_id', 'url', 'path', 'sha256', 'commit_sha', 'new_sha', 'action', 'task_ref', 'worktree', 'branch', 'target_branch', 'mode', 'blocker'
+            'status', 'exit_code', 'job_id', 'run_id', 'url', 'path', 'sha256', 'commit_sha', 'new_sha', 'action', 'task_ref', 'worktree', 'branch', 'target_branch', 'mode', 'blocker',
+            'error_detail', 'recovery_details'
         ) if isinstance(result, dict) and key in result}
         if include_result:
             if len(row['result'].encode('utf-8')) <= READBACK_BYTES:
@@ -352,7 +395,10 @@ def _recovery_snapshot(cwd: str, body: dict[str, Any]) -> dict[str, Any]:
     for j in jobs[:3]:
         if j.get("status") in {"not_polled","running","starting"}: next_actions.append({"operation":"job_wait","job_id":j["job_id"]})
     return {"status":"ok","action":"recovery_snapshot","uncertain_operations":uncertain,"recent_operations":operations,"active_works":[_work_public(r) for r in work_rows],
-        "candidate_jobs":jobs,"next_actions":next_actions,"safe_to_start_new_side_effect":not bool(uncertain),"note":"Read-only recovery guidance; no side effect is retried or reconciled automatically."}
+        "candidate_jobs":jobs,"next_actions":next_actions,"safe_to_start_new_side_effect":not bool(uncertain),
+        "safe_to_continue_disjoint_work":True,
+        "side_effect_safety_scope":"An unknown outcome blocks replay or a potentially overlapping effect on the same operation/resources. It is not a project-wide work lock: read-only checks and separately verified disjoint targets may continue under their own guards.",
+        "note":"Read-only recovery guidance; no side effect is retried or reconciled automatically."}
 
 def process_read(cwd: str, operation: str, body: dict[str, Any]) -> dict[str, Any]:
     cwd = _root(cwd)
@@ -437,20 +483,51 @@ async def recorded_call(project_root: str, project_id: str, plane: str, action: 
         LOG.info('operation_finished operation_id=%s status=%s', row['operation_id'], result.get('status'))
         return {**result, 'operation_id': row['operation_id'], 'replayed': False}
     except BaseException as exc:
-        # A deterministic missing-target or denied validation is known, not
-        # an uncertain mutation. In particular managed_worktree(status)
-        # without a task receipt must never be reported as outcome_unknown.
-        known = isinstance(exc, ProbeError) and exc.status in {'denied', 'not_found'}
+        # Classify a failure as known only with explicit proof that no effect
+        # began, or that rollback and absence of collateral effects were verified.
+        recovery_details = getattr(exc, 'recovery_details', None)
+        pre_effect_verified = (
+            isinstance(recovery_details, dict)
+            and recovery_details.get('side_effects_started') is False
+            and recovery_details.get('rollback_verified') is True
+            and recovery_details.get('collateral_effects_verified') is True
+            and not recovery_details.get('residual_state')
+        )
+        rollback_verified = (
+            isinstance(recovery_details, dict)
+            and recovery_details.get('rollback_verified') is True
+            and recovery_details.get('collateral_effects_verified') is True
+            and not recovery_details.get('residual_state')
+        )
+        # Preserve the established, narrowly defined missing-binding status
+        # read: this read-only mode cannot have mutated a managed worktree.
+        known_missing_binding = (
+            operation == 'managed_worktree'
+            and action.get('mode') == 'status'
+            and isinstance(exc, ProbeError)
+            and exc.status == 'not_found'
+        )
+        known = pre_effect_verified or rollback_verified or known_missing_binding
         state = 'failed' if known else 'outcome_unknown'
         category = exc.category if isinstance(exc, ProbeError) else type(exc).__name__
-        outcome = {'status': exc.status if known else state,
-                   'error_category': category}
+        error_detail, safe_recovery = _error_diagnostics(exc)
+        outcome = {
+            'status': (exc.status if known_missing_binding else 'failed') if known else state,
+            'error_category': category,
+            'error_detail': error_detail,
+        }
+        if safe_recovery is not None:
+            outcome['recovery_details'] = safe_recovery
         if operation == 'managed_worktree':
             outcome.update({
                 'task_ref': action.get('task_ref'),
                 'mode': action.get('mode'),
                 'worktree': action.get('worktree'),
             })
+        LOG.warning(
+            'operation_error operation_id=%s operation=%s state=%s category=%s detail=%s',
+            row['operation_id'], operation, state, category, error_detail,
+        )
         try:
             await asyncio.shield(asyncio.to_thread(_finish, row['operation_id'],
                 outcome, state, category))

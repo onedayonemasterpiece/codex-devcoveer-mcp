@@ -47,6 +47,8 @@ def test_recovery_snapshot_never_reexecutes(tmp_path,monkeypatch):
         finally: recovery.CONTEXT.reset(token)
     run(scenario()); snap=recovery.process_read(str(tmp_path),"recovery_snapshot",{"work_id":w["work_id"],"limit":10})
     assert calls==[1] and not snap["safe_to_start_new_side_effect"] and snap["uncertain_operations"]
+    assert snap["safe_to_continue_disjoint_work"] is True
+    assert "potentially overlapping" in snap["side_effect_safety_scope"]
     assert any(x["operation"]=="operation_get" for x in snap["next_actions"])
 def test_concise_validation_and_version():
     assert "expected_count" in json.dumps(gateway.describe_plane("project_action","text_edit")["payload_schema"])
