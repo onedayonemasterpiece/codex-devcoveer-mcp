@@ -347,3 +347,136 @@ def test_requirements_contract_cannot_be_staged_through_source_handoff(tmp_path:
 
     with pytest.raises(SourceHandoffError, match="requirements contract changes are not accepted"):
         stage(repo, base, patch, tmp_path / "handoffs")
+
+
+def test_preflight_failure_reports_no_side_effects(tmp_path: Path) -> None:
+    repo, base = make_repo(tmp_path)
+    root = tmp_path / "handoffs"
+    patch = b"invalid-but-hash-pinned"
+    with pytest.raises(SourceHandoffError, match="patch sha256 mismatch") as caught:
+        stage_source_handoff(repo, "example-project", base, patch, "0" * 64, root=root)
+
+    assert caught.value.recovery_details == {
+        "phase": "preflight",
+        "side_effects_started": False,
+        "rollback_verified": True,
+        "collateral_effects_verified": True,
+        "residual_state": {},
+        "outcome": "failed",
+    }
+    assert not root.exists()
+    assert len(git(repo, "worktree", "list", "--porcelain").split(b"worktree ")) == 2
+
+
+def test_partial_stage_failure_is_failed_only_after_verified_rollback(tmp_path: Path) -> None:
+    repo, base = make_repo(tmp_path)
+    root = tmp_path / "handoffs"
+    patch = b"not a git patch\n"
+
+    with pytest.raises(SourceHandoffError, match="patch") as caught:
+        stage(repo, base, patch, root)
+
+    details = caught.value.recovery_details
+    assert details["phase"] == "rollback"
+    assert details["side_effects_started"] is True
+    assert details["rollback_verified"] is True
+    assert details["collateral_effects_verified"] is True
+    assert details["residual_state"] == {}
+    assert details["outcome"] == "failed"
+    assert len(git(repo, "worktree", "list", "--porcelain").split(b"worktree ")) == 2
+    assert list(root.iterdir()) == []
+
+
+def test_failed_stage_rollback_preserves_residual_worktree(tmp_path: Path, monkeypatch) -> None:
+    import runtime.source_handoff as sh
+
+    repo, base = make_repo(tmp_path)
+    root = tmp_path / "handoffs"
+    patch = b"not a git patch\n"
+    cleanup_calls = []
+
+    def refuse_cleanup(project_root: Path, workspace: Path):
+        cleanup_calls.append(workspace)
+        return {
+            "rollback_verified": False,
+            "workspace_exists": workspace.exists(),
+            "worktree_registered": True,
+            "worktree": str(workspace),
+            "remove_exit_code": 1,
+        }
+
+    monkeypatch.setattr(sh, "_remove_worktree", refuse_cleanup)
+    with pytest.raises(SourceHandoffError) as caught:
+        stage(repo, base, patch, root)
+
+    assert len(cleanup_calls) == 1
+    workspace = cleanup_calls[0]
+    assert workspace.exists()
+    assert (workspace / "keep.txt").read_text(encoding="utf-8") == "keep\n"
+    details = caught.value.recovery_details
+    assert details["rollback_verified"] is False
+    assert details["outcome"] == "outcome_unknown"
+    assert details["residual_state"]["workspace_exists"] is True
+    assert details["residual_state"]["worktree_registered"] is True
+    assert (workspace.parent / "meta.json").exists() is False
+
+
+def test_existing_handoff_metadata_write_error_is_not_claimed_as_no_effect(tmp_path: Path, monkeypatch) -> None:
+    import runtime.source_handoff as sh
+
+    repo, base = make_repo(tmp_path)
+    patch = build_patch(repo, base)
+    root = tmp_path / "handoffs"
+    created = stage(repo, base, patch, root)
+    handoff_dir = root / created["handoffId"]
+    workspace = handoff_dir / "worktree"
+    original_atomic_json = sh._atomic_json
+
+    def fail_existing_metadata(path: Path, payload: dict[str, object]) -> None:
+        if path == handoff_dir / "meta.json":
+            raise OSError("metadata write failed")
+        original_atomic_json(path, payload)
+
+    monkeypatch.setattr(sh, "_atomic_json", fail_existing_metadata)
+    with pytest.raises(OSError, match="metadata write failed") as caught:
+        stage(repo, base, patch, root)
+
+    # No no-effect proof is attached: the existing metadata update was attempted.
+    assert getattr(caught.value, "recovery_details", None) is None
+    assert workspace.is_dir()
+    assert json.loads((handoff_dir / "meta.json").read_text())["id"] == created["handoffId"]
+    assert (workspace / "change.txt").read_text() == "new\n"
+
+
+def test_metadata_directory_removal_failure_is_reported_as_unknown(tmp_path: Path, monkeypatch) -> None:
+    repo, base = make_repo(tmp_path)
+    patch = build_patch(repo, base)
+    root = tmp_path / "handoffs"
+    created = stage(repo, base, patch, root)
+    handoff_dir = root / created["handoffId"]
+    workspace = handoff_dir / "worktree"
+    original_rmdir = Path.rmdir
+
+    def fail_handoff_dir(path: Path) -> None:
+        if path == handoff_dir:
+            raise PermissionError("metadata directory busy")
+        original_rmdir(path)
+
+    monkeypatch.setattr(Path, "rmdir", fail_handoff_dir)
+    with pytest.raises(OSError, match="metadata directory busy") as caught:
+        cleanup_source_handoff(created["handoffId"], root=root)
+
+    details = caught.value.recovery_details
+    assert details["phase"] == "cleanup_metadata"
+    assert details["rollback_verified"] is True
+    assert details["collateral_effects_verified"] is False
+    assert details["outcome"] == "outcome_unknown"
+    assert details["residual_state"] == {
+        "handoff_directory": created["handoffId"],
+        "entries": [],
+        "worktree_removed": True,
+    }
+    assert not workspace.exists()
+    assert handoff_dir.is_dir()
+    listing = git(repo, "worktree", "list", "--porcelain").decode()
+    assert str(workspace.resolve()) not in listing
