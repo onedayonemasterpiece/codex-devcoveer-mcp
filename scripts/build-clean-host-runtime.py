@@ -2540,6 +2540,8 @@ STREET_STORY_DEPLOYMENT_RECEIPT_INPUT_SCHEMA: dict[str, Any] = {
                 operation_id = getattr(exc, "operation_id", None)
                 if operation_id:
                     payload["operationId"] = operation_id
+                if isinstance(recovery, dict):
+                    payload["recoveryDetails"] = recovery
                 return _tool_result(payload, error=True)
 
         if name == "cleanup_source_handoff":
@@ -2562,6 +2564,8 @@ STREET_STORY_DEPLOYMENT_RECEIPT_INPUT_SCHEMA: dict[str, Any] = {
                 operation_id = getattr(exc, "operation_id", None)
                 if operation_id:
                     payload["operationId"] = operation_id
+                if isinstance(recovery, dict):
+                    payload["recoveryDetails"] = recovery
                 return _tool_result(payload, error=True)
 
         if name == "street_story_materialize_release":

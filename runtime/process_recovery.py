@@ -537,10 +537,20 @@ async def recorded_call(project_root: str, project_id: str, plane: str, action: 
             setattr(exc, 'operation_id', row['operation_id'])
         except Exception:
             pass
-        if isinstance(exc, ProbeError):
-            wrapped = ProbeError(exc.category, f'{exc} [operation_id={row["operation_id"]}]',
-                                 status=exc.status, exit_code=exc.exit_code)
+        if isinstance(exc, ProbeError) or getattr(exc, 'category', None) or isinstance(recovery_details, dict):
+            if isinstance(exc, ProbeError):
+                category = exc.category
+                status = exc.status
+                exit_code = exc.exit_code
+            else:
+                category = str(getattr(exc, 'category', type(exc).__name__))
+                status = state
+                exit_code = None
+            wrapped = ProbeError(category, f'{exc} [operation_id={row["operation_id"]}]',
+                                 status=status, exit_code=exit_code)
             wrapped.operation_id = row['operation_id']
+            if safe_recovery is not None:
+                wrapped.recovery_details = safe_recovery
             raise wrapped from exc
         raise
     finally:
