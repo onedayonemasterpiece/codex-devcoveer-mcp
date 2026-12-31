@@ -533,9 +533,15 @@ async def recorded_call(project_root: str, project_id: str, plane: str, action: 
                 outcome, state, category))
         except (OSError, sqlite3.Error, asyncio.CancelledError):
             pass
+        try:
+            setattr(exc, 'operation_id', row['operation_id'])
+        except Exception:
+            pass
         if isinstance(exc, ProbeError):
-            raise ProbeError(exc.category, f'{exc} [operation_id={row["operation_id"]}]',
-                             status=exc.status, exit_code=exc.exit_code) from exc
+            wrapped = ProbeError(exc.category, f'{exc} [operation_id={row["operation_id"]}]',
+                                 status=exc.status, exit_code=exc.exit_code)
+            wrapped.operation_id = row['operation_id']
+            raise wrapped from exc
         raise
     finally:
         CONTEXT.reset(token)

@@ -76,6 +76,14 @@ def stage(repo: Path, base: str, patch: bytes, root: Path):
     )
 
 
+def make_handoff_cleanup_safe(repo: Path, workspace: Path) -> None:
+    git(workspace, "config", "user.email", "tests@example.invalid")
+    git(workspace, "config", "user.name", "Source Handoff Tests")
+    git(workspace, "commit", "-m", "accept handoff changes")
+    head = git(workspace, "rev-parse", "HEAD").decode().strip()
+    git(repo, "branch", "accepted-handoff", head)
+
+
 class TestStageSourceHandoff:
     """Tests for stage_source_handoff MCP method behavior."""
 
@@ -163,6 +171,7 @@ class TestCleanupSourceHandoff:
         root = tmp_path / "handoffs"
         result = stage(repo, base, patch, root)
         workspace = resolve_source_handoff(result["handoffId"], root=root)
+        make_handoff_cleanup_safe(repo, workspace)
 
         removed = cleanup_source_handoff(result["handoffId"], root=root)
         assert removed == {"handoffId": result["handoffId"], "removed": True}
@@ -175,6 +184,8 @@ class TestCleanupSourceHandoff:
         patch = build_patch(repo, base)
         root = tmp_path / "handoffs"
         result = stage(repo, base, patch, root)
+        workspace = resolve_source_handoff(result["handoffId"], root=root)
+        make_handoff_cleanup_safe(repo, workspace)
 
         cleanup_source_handoff(result["handoffId"], root=root)
         again = cleanup_source_handoff(result["handoffId"], root=root)
@@ -185,6 +196,8 @@ class TestCleanupSourceHandoff:
         patch = build_patch(repo, base)
         root = tmp_path / "handoffs"
         result = stage(repo, base, patch, root)
+        workspace = resolve_source_handoff(result["handoffId"], root=root)
+        make_handoff_cleanup_safe(repo, workspace)
 
         cleanup_source_handoff(result["handoffId"], root=root)
         handoff_dir = root / result["handoffId"]
@@ -305,6 +318,16 @@ class TestIdempotentHandoff:
 def test_generated_bridge_allows_explicit_sha_pinned_empty_patch() -> None:
     builder = (Path(__file__).resolve().parents[1] / "scripts/build-clean-host-runtime.py").read_text()
     assert '"type": "string", "minLength": 0, "maxLength": 16777216' in builder
+
+
+def test_standalone_handoff_methods_use_direct_ops_recovery_and_stable_task_key() -> None:
+    builder = (Path(__file__).resolve().parents[1] / "scripts/build-clean-host-runtime.py").read_text()
+    assert '"task": {' in builder
+    assert "Stable logical Task ID across recurring windows" in builder
+    assert '"required": ["project", "handoff_id"]' in builder
+    assert builder.count("result = await _run_project_action(project.path, project.canonical, action)") == 2
+    assert "_stage_source_handoff" not in builder
+    assert "_cleanup_source_handoff" not in builder
 
 
 class TestMethodTablePreservation:
