@@ -98,7 +98,7 @@ def test_action_schemas_are_typed_and_do_not_expose_shell_surface():
     }))
 
 
-def test_stage_source_handoff_uses_task_as_stable_workspace_key(tmp_path: Path, monkeypatch):
+def test_stage_source_handoff_separates_task_identity_from_attempt_workspace_key(tmp_path: Path, monkeypatch):
     repo = init_repo(tmp_path / "repo")
     seen = []
 
@@ -130,23 +130,44 @@ def test_stage_source_handoff_uses_task_as_stable_workspace_key(tmp_path: Path, 
     }
     validator = Draft202012Validator(da.PROJECT_ACTION_INPUT_SCHEMA)
 
-    task_action = {"project": "p", "action": {**base_action, "task": "RKB-MAIN-009",
-                                                "request_key": "attempt-window-a"}}
+    # Legacy first attempt: task alone remains a valid default workspace key.
+    task_action = {
+        "project": "p",
+        "action": {**base_action, "task": "RKB-MAIN-009", "request_key": "attempt-window-a"},
+    }
     assert list(validator.iter_errors(task_action)) == []
     result = run(da._run_project_action_inner(str(repo), "p", task_action["action"]))
     assert result["status"] == "ok"
+    assert result["task"] == "RKB-MAIN-009"
     assert seen == ["RKB-MAIN-009"]
 
+    # A clean retry keeps the logical task stable and gets a new physical key.
+    fresh_attempt = {
+        "project": "p",
+        "action": {
+            **base_action,
+            "task": "RKB-MAIN-009",
+            "workspace_key": "RKB-MAIN-009/attempt-002",
+            "request_key": "attempt-window-b",
+        },
+    }
+    assert list(validator.iter_errors(fresh_attempt)) == []
+    result = run(da._run_project_action_inner(str(repo), "p", fresh_attempt["action"]))
+    assert result["status"] == "ok"
+    assert result["task"] == "RKB-MAIN-009"
+    assert seen == ["RKB-MAIN-009", "RKB-MAIN-009/attempt-002"]
+
+    # Legacy callers that supplied only workspace_key remain supported.
     legacy_action = {**base_action, "workspace_key": "legacy-request-key"}
     result = run(da._run_project_action_inner(str(repo), "p", legacy_action))
     assert result["status"] == "ok"
-    assert seen == ["RKB-MAIN-009", "legacy-request-key"]
+    assert seen == ["RKB-MAIN-009", "RKB-MAIN-009/attempt-002", "legacy-request-key"]
 
     handoff_id = "src_" + "b" * 24
     cleanup_action = {
         "project": "p",
         "action": {"kind": "cleanup_source_handoff", "handoff_id": handoff_id,
-                    "request_key": "cleanup-attempt-a"},
+                   "request_key": "cleanup-attempt-a"},
     }
     assert list(validator.iter_errors(cleanup_action)) == []
     cleanup_result = run(da._run_project_action_inner(str(repo), "p", cleanup_action["action"]))
@@ -155,11 +176,6 @@ def test_stage_source_handoff_uses_task_as_stable_workspace_key(tmp_path: Path, 
         "handoffId": handoff_id, "removed": True,
     }
     assert cleanup_calls == [(handoff_id, repo.resolve(), "p")]
-
-    conflicting_action = {**base_action, "task": "stable-task", "workspace_key": "different-key"}
-    with pytest.raises(da.ProbeError, match="must match when both are supplied"):
-        run(da._run_project_action_inner(str(repo), "p", conflicting_action))
-
 
 def test_migrate_source_handoff_action_schema_and_dispatch_are_task_keyed(tmp_path: Path, monkeypatch):
     repo = init_repo(tmp_path / "repo")
