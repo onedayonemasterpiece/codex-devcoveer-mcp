@@ -135,3 +135,16 @@ At inspection, installed MCP manifest reported version `3.39.0-native-thread-lin
 - Failed preflight operation: `op_2e90365d6cdd942ff30b7d3e`
 
 **Update discipline:** append dated observations and exact evidence references to this file after each meaningful action. Keep hypotheses separate from verified facts. Do not close this incident until all acceptance gates above have evidence.
+
+
+### 2027-01-02 08:35 UTC — installed-source provenance verified
+
+- Read back durable job `job_69badb05fd94ef7d38e172d6` (started 01:25 UTC; terminal `succeeded`, exit code 0). Its output explicitly records `source_sha=2afb4d7dde0417386d7e553196c61553cf406ede`, matching the fresh current `origin/main` after PR #201.
+- Same job: `clean_host_build=PASS`; candidate MCP acceptance PASS, version `3.39.0-native-thread-links`, 27 tools; canonical wrapper acceptance PASS; `tunnel_ready=PASS`; evidence directory `/home/dev/artifacts/codex-devcoveer-mcp/20270102T012550Z-install-current-runtime`.
+- A fresh installed `mcp_manifest` readback reports the same version/tool count and bridge SHA-256 `6d2aab37abd8c74d768c4b0980032db8fee171e65e8eee2ea346addce4ac92a1`. This correlates source commit to installed build and current manifest; it does not yet verify task-specific worktree routing or simultaneous Launcher execution.
+- Current capacity probe still reports 216,743,936 bytes free on the shared volume. The original task-keyed handoff preflight failure remains unretried; no cleanup was undertaken.
+- Evidence: `job:job_69badb05fd94ef7d38e172d6`; `mcp_manifest:3.39.0-native-thread-links/6d2aab37abd8c74d768c4b0980032db8fee171e65e8eee2ea346addce4ac92a1`; `resources:free_bytes=216743936`.
+
+### Current next action
+
+Continue the existing `work_aae16f93cbe83166fcdee012` checkpoint and its task identity. Resolve the disk-capacity gate without touching dirty/unique user work; then stage its exact-base handoff using the same stable task key and verify the receipt. Implement and test the gateway path-binding criteria before attempting the two-task live concurrency smoke. Do not start a parallel clone of this work or create a replacement task key.
