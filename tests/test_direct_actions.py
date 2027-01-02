@@ -161,6 +161,75 @@ def test_stage_source_handoff_uses_task_as_stable_workspace_key(tmp_path: Path, 
         run(da._run_project_action_inner(str(repo), "p", conflicting_action))
 
 
+def test_migrate_source_handoff_action_schema_and_dispatch_are_task_keyed(tmp_path: Path, monkeypatch):
+    repo = init_repo(tmp_path / "repo")
+    monkeypatch.setattr(da, "_handoff_binding", lambda _root, project_id: (project_id, False, None))
+
+    async def binding_for_root(_config, binding_id, _root):
+        return binding_id, {}, False
+
+    monkeypatch.setattr(da, "_binding_for_root", binding_for_root)
+    monkeypatch.setattr(da, "_load_config", lambda _path: {})
+    observed = {}
+
+    def fake_migrate(
+        root, project_id, source_handoff_id, workspace_key, base_sha,
+        expected_source_head, paths, expected_file_sha256, *, expected_patch_sha256=None,
+    ):
+        observed.update({
+            "root": Path(root).resolve(),
+            "project_id": project_id,
+            "source_handoff_id": source_handoff_id,
+            "workspace_key": workspace_key,
+            "base_sha": base_sha,
+            "expected_source_head": expected_source_head,
+            "paths": paths,
+            "expected_file_sha256": expected_file_sha256,
+            "expected_patch_sha256": expected_patch_sha256,
+        })
+        return {"status": "ok", "action": "migrate_source_handoff", "successorHandoffId": "src_" + "b" * 24}
+
+    monkeypatch.setattr(da, "migrate_source_handoff", fake_migrate)
+
+    action = {
+        "kind": "migrate_source_handoff",
+        "source_handoff_id": "src_" + "a" * 24,
+        "task": "RKB-FIOO-020",
+        "base_sha": "1" * 40,
+        "expected_source_head": "2" * 40,
+        "paths": ["notebooks/main/rkb-vk-comments-monitor.ipynb", "tests/test_history.py"],
+        "expected_file_sha256": {
+            "notebooks/main/rkb-vk-comments-monitor.ipynb": "3" * 64,
+            "tests/test_history.py": "4" * 64,
+        },
+        "expected_patch_sha256": "5" * 64,
+        "request_key": "fioo020-migrate-20270102",
+    }
+    validator = Draft202012Validator(da.PROJECT_ACTION_INPUT_SCHEMA)
+    envelope = {"project": "p", "action": action}
+    assert list(validator.iter_errors(envelope)) == []
+    result = run(da._run_project_action_inner(str(repo), "p", action))
+    assert result == {
+        "status": "ok",
+        "action": "migrate_source_handoff",
+        "successorHandoffId": "src_" + "b" * 24,
+    }
+    assert observed == {
+        "root": repo.resolve(),
+        "project_id": "p",
+        "source_handoff_id": "src_" + "a" * 24,
+        "workspace_key": "RKB-FIOO-020",
+        "base_sha": "1" * 40,
+        "expected_source_head": "2" * 40,
+        "paths": action["paths"],
+        "expected_file_sha256": action["expected_file_sha256"],
+        "expected_patch_sha256": "5" * 64,
+    }
+
+    invalid = {**envelope, "action": {k: v for k, v in action.items() if k != "expected_file_sha256"}}
+    assert list(validator.iter_errors(invalid))
+
+
 def test_run_tool_is_project_scoped_and_has_fixed_executable(tmp_path: Path, monkeypatch):
     repo = init_repo(tmp_path / "repo")
     cfg = write_cfg(tmp_path / "cfg.json", repo)
