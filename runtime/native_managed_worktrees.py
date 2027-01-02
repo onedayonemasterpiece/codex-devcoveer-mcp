@@ -309,6 +309,81 @@ def _check_record(record: dict[str, Any], root: Path, worktree: Path, branch: st
         raise ProbeError("record_denied", "managed worktree record ownership mismatch", status="denied")
 
 
+def resolve_active_worktree(root: Path, project: str, owner_work_id: str) -> str | None:
+    """Resolve the exact active task-owned checkout; return None only for legacy work.
+
+    A missing receipt is compatible with older tasks only when no managed path or
+    branch residue exists. Once a receipt exists, every ownership/path/state check
+    fails closed. The metadata lock is held only during resolution, never while the
+    caller edits files or runs tests.
+    """
+    if not isinstance(owner_work_id, str) or WORK_ID_RE.fullmatch(owner_work_id) is None:
+        raise ProbeError("task_binding_required",
+                         "managed worktree routing requires an exact DevCoveer work_id",
+                         status="denied")
+    root = Path(root)
+    worktree, marker, branch = _validate(root, project, owner_work_id)
+    _verify_task_ref(root, owner_work_id, owner_work_id)
+    root = root.resolve(strict=True)
+
+    with _guard():
+        record = _load(marker)
+        if record is None:
+            branch_exists = _git(
+                root, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}",
+                check=False,
+            ).returncode == 0
+            if worktree.exists() or worktree.is_symlink() or branch_exists:
+                raise ProbeError(
+                    "worktree_receipt_missing",
+                    "managed task path or branch exists without its ownership receipt",
+                    status="denied",
+                )
+            return None
+
+        _check_record(record, root, worktree, branch, owner_work_id, owner_work_id)
+        if record.get("state") != "active":
+            raise ProbeError(
+                "worktree_inactive",
+                "task-owned managed worktree is not in the active state",
+                status="denied",
+            )
+
+        candidate = Path(record["worktree"])
+        if candidate.is_symlink() or not candidate.is_dir():
+            raise ProbeError(
+                "worktree_missing",
+                "task-owned managed worktree is missing or symlinked",
+                status="denied",
+            )
+        try:
+            resolved = candidate.resolve(strict=True)
+        except OSError as exc:
+            raise ProbeError(
+                "worktree_missing",
+                "task-owned managed worktree cannot be resolved",
+                status="denied",
+            ) from exc
+        if resolved == root:
+            raise ProbeError("worktree_denied",
+                             "managed task worktree cannot be the canonical checkout",
+                             status="denied")
+        top = _git(resolved, "rev-parse", "--show-toplevel").stdout.strip()
+        if top != str(resolved) or not _registered(root, resolved):
+            raise ProbeError(
+                "worktree_unregistered",
+                "task-owned worktree is no longer registered under the canonical repository",
+                status="denied",
+            )
+        if _branch(resolved) != record.get("branch"):
+            raise ProbeError(
+                "worktree_branch_mismatch",
+                "task-owned worktree branch no longer matches its receipt",
+                status="denied",
+            )
+        return str(resolved)
+
+
 def _registered_external(root: Path, raw_path: str, expected_branch: str,
                          expected_head: str) -> Path:
     """Prove exact existing worktree identity without modifying any checkout."""
