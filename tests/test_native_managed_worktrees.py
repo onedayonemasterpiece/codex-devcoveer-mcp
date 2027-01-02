@@ -20,6 +20,8 @@ from process_recovery import CONTEXT
 
 REF_1 = "01a13f72-3423-7170-95c5-bee77e6a870d"
 REF_2 = "01a13f73-3423-7170-95c5-bee77e6a870d"
+WORK_REF_1 = "work_" + "a" * 24
+WORK_REF_2 = "work_" + "b" * 24
 
 
 def git(root: Path, *args: str, check: bool = True) -> str:
@@ -64,8 +66,9 @@ def repo(tmp_path: Path, monkeypatch, request):
     return root
 
 
-def perform(root: Path, mode: str, ref: str = REF_1, **opts):
-    owner = "work_" + hashlib.sha256(ref.encode()).hexdigest()[:24]
+def perform(root: Path, mode: str, ref: str = REF_1, *, owner_work_id: str | None = None, **opts):
+    owner = owner_work_id or (ref if ref.startswith("work_")
+                              else "work_" + hashlib.sha256(ref.encode()).hexdigest()[:24])
     token = CONTEXT.set({"work_id": owner})
     try:
         return manager.managed_worktree(root, root.name,
@@ -100,6 +103,47 @@ def test_create_merge_and_cleanup_same_owned_checkout(repo):
     assert git(repo, "branch", "--list", created["branch"]) == ""
     assert perform(repo, "finish", expected_head=head)["already_finished"]
 
+
+
+def test_managed_worktree_schema_accepts_native_and_bound_work_ids():
+    variant = next(
+        item for item in actions._PROJECT_ACTION_SCHEMA["oneOf"]
+        if item.get("properties", {}).get("kind", {}).get("const") == "managed_worktree"
+    )
+    validator = Draft202012Validator(variant)
+    for ref in (REF_1, WORK_REF_1):
+        validator.validate({"kind": "managed_worktree", "mode": "create", "task_ref": ref})
+
+
+def test_bound_work_ids_support_parallel_task_branches(repo, monkeypatch):
+    def native_session_must_not_be_used(*_args, **_kwargs):
+        pytest.fail("a verified DevCoveer work_id must not require a Codex Native session")
+    monkeypatch.setattr(manager, "read_native_thread", native_session_must_not_be_used)
+    # The /proc scan is an environmental cleanup safeguard; keep this Git lifecycle regression deterministic.
+    monkeypatch.setattr(manager, "_in_use", lambda _path: False)
+
+    first = perform(repo, "create", WORK_REF_1)
+    second = perform(repo, "create", WORK_REF_2)
+    first_path, second_path = Path(first["worktree"]), Path(second["worktree"])
+    assert first["branch"] != second["branch"]
+    head1 = commit_change(first_path, "first-independent.txt", "first\n")
+    head2 = commit_change(second_path, "second-independent.txt", "second\n")
+
+    # Each task writes independently; only the short integration step is serialized.
+    done1 = perform(repo, "finish", WORK_REF_1, expected_head=head1)
+    done2 = perform(repo, "finish", WORK_REF_2, expected_head=head2)
+    assert done1.get("merged") and done1.get("cleaned"), done1
+    assert done2.get("merged") and done2.get("cleaned"), done2
+    assert (repo / "first-independent.txt").read_text() == "first\n"
+    assert (repo / "second-independent.txt").read_text() == "second\n"
+    assert not first_path.exists() and not second_path.exists()
+
+
+def test_bound_work_id_cannot_be_replaced_by_another_checkpoint(repo):
+    with pytest.raises(actions.ProbeError, match="match the bound DevCoveer work_id"):
+        perform(repo, "create", WORK_REF_1, owner_work_id=WORK_REF_2)
+    assert not manager.WORKTREE_ROOT.exists() or not list(manager.WORKTREE_ROOT.iterdir())
+    assert not manager.RECORD_ROOT.exists() or not list(manager.RECORD_ROOT.glob("*.json"))
 
 
 def test_create_uses_fresh_remote_default_branch_not_feature_head(repo, tmp_path: Path):

@@ -24,6 +24,7 @@ from native_thread_links import read_native_thread
 WORKTREE_ROOT = Path("/home/dev/.codex/worktrees/devcoveer-managed")
 RECORD_ROOT = Path.home() / ".local/share/openai-codex-mcp/managed-worktrees"
 THREAD_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+WORK_ID_RE = re.compile(r"^work_[0-9a-f]{24}$")
 PROJECT_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,80}$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 MAX_ACTIVE_PER_PROJECT = 12
@@ -50,8 +51,9 @@ def _git(root: Path, *args: str, check: bool = True, timeout: int = 40) -> subpr
 
 
 def _validate(root: Path, project: str, ref: str) -> tuple[Path, Path, str]:
-    if PROJECT_RE.fullmatch(project) is None or THREAD_RE.fullmatch(ref) is None:
-        raise ProbeError("invalid_input", "managed worktree requires exact project and native task/thread ID", status="denied")
+    if PROJECT_RE.fullmatch(project) is None or not (
+            THREAD_RE.fullmatch(ref) or WORK_ID_RE.fullmatch(ref)):
+        raise ProbeError("invalid_input", "managed worktree requires exact project and native thread UUID or DevCoveer work_id", status="denied")
     if root.is_symlink():
         raise ProbeError("root_denied", "canonical checkout is a symlink", status="denied")
     root = root.resolve(strict=True)
@@ -152,6 +154,19 @@ def _verify_native_task(root: Path, ref: str) -> None:
         raise ProbeError("task_unverified",
                          "task_ref must resolve to a native thread in this canonical project",
                          status="denied") from exc
+
+
+def _verify_task_ref(root: Path, ref: str, owner_work_id: str) -> None:
+    # Launcher/Direct Ops tasks have no Codex Native thread. Their durable
+    # DevCoveer work checkpoint is the task identity; the gateway has already
+    # verified that this exact work_id belongs to the resolved physical repo.
+    if WORK_ID_RE.fullmatch(ref):
+        if ref != owner_work_id:
+            raise ProbeError("task_unverified",
+                             "work_id task_ref must match the bound DevCoveer work_id",
+                             status="denied")
+        return
+    _verify_native_task(root, ref)
 
 
 def _canonical_base(root: Path) -> tuple[str, str]:
@@ -401,7 +416,7 @@ def managed_worktree(root: Path, project: str, action: dict[str, Any]) -> dict[s
     root = Path(root)
     worktree, marker, branch = _validate(root, project, ref)
     root = root.resolve(strict=True)
-    _verify_native_task(root, ref)
+    _verify_task_ref(root, ref, owner_work_id)
 
     with _guard():
         record = _load(marker)
@@ -555,13 +570,14 @@ def policy_prompt(access: str | None, task_ref: str) -> str:
         return ""
     return (
         "\nPARALLEL WORKTREE LIFECYCLE (owner-approved):\n"
-        f"- Current native thread: {task_ref}. Use this exact UUID only; the server verifies that its native session exists and its recorded cwd is this canonical project. Open one durable work checkpoint and pass its work_id on every direct_ops_v2 lifecycle call; the receipt binds both values. Supply a stable request_key for create and reuse it after an uncertain result.\n"
+        f"- Current task identity: {task_ref}. For a Codex Native task this is the verified thread UUID. For a ChatGPT Launcher/Direct Ops task, set task_ref to the exact bound DevCoveer work_id and pass that same work_id in metadata on every lifecycle call; the gateway verifies that the checkpoint belongs to this physical project. Never substitute a per-window Launcher job ID or ChatGPT chat ID. Use a stable request_key for create and reuse it after an uncertain result.\n"
         "- Call direct_ops_v2 with project=<canonical project>, plane=project_action, "
-        "operation=managed_worktree. If a separate Git worktree already exists for "
-        "this task, use mode=adopt with task_ref=<thread ID>, worktree=<exact "
-        "existing absolute path>, expected_branch=<exact branch>, expected_head=<SHA>. "
-        "Never create a second copy while adopting one. Otherwise use mode=create "
-        "with task_ref=<thread ID> ONLY. Create resolves origin's advertised default "
+        "operation=managed_worktree. Use the same task_ref for every lifecycle call: "
+        "the verified native thread UUID for Codex Native, or the exact bound DevCoveer "
+        "work_id for Launcher/Direct Ops. If a separate Git worktree already exists "
+        "for this task, use mode=adopt with worktree=<exact existing absolute path>, "
+        "expected_branch=<exact branch>, expected_head=<SHA>. Never create a second "
+        "copy while adopting one. Otherwise use mode=create. Create resolves origin's advertised default "
         "branch, fetches its fresh tip without switching the canonical checkout, and "
         "rejects expected_branch/expected_head; "
         "it never checks out an arbitrary branch, commit or PR. "

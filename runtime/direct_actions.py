@@ -137,7 +137,7 @@ _PROJECT_ACTION_SCHEMA: dict[str, Any] = {
         {"type":"object","properties":{
             "kind":{"const":"managed_worktree"},
             "mode":{"type":"string","enum":["create","adopt","status","finish"]},
-            "task_ref":{"type":"string","minLength":36,"maxLength":36},
+            "task_ref":{"type":"string","minLength":29,"maxLength":36,"pattern":r"^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|work_[0-9a-f]{24})$"},
             "worktree":{"type":"string","minLength":1,"maxLength":1000},
             "expected_branch":{"type":"string","pattern":r"^chatgpt/[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$"},
             "expected_head":{"type":"string","pattern":r"^[0-9a-f]{40}$"}
