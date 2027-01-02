@@ -266,3 +266,40 @@ This is not a Git conflict or writer lock. It is an overly broad process-scan cl
 - Fresh full Actions run #239 (`53279773511`) has started on the corrected head; current status is `in_progress`. Do not merge until this run returns success.
 - The process-scan diagnosis is now independently reproduced: only PID 2587 has inaccessible procfs state; its readable metadata confirms comm `ssh-agent`, cgroup `0::/user.slice/user-1001.slice/user@1001.service/app.slice/ssh-agent.service`, UID/loginuid 1001, sessionid 1. Its cwd/exe/fd are PermissionDenied and no target worktree path matched before the manager reported `worktree_in_use`.
 - After PR #204 CI success and merge/deploy, repeat the isolated create/commit/finish test and the active-checkout protection test. Full lifecycle suite must pass; preserve fail-closed behavior for all other process access errors.
+
+
+### 2027-01-02 09:49 UTC — lifecycle fix merged, installed and exercised
+
+- PR #204 was merged after its corrected full Actions workflow #241 (`53279898293`) completed successfully. Exact pytest summary: **642 passed, 6 skipped, 1 warning in 18.51s**. Merged main commit: `d23daa9a6a68d118a75c33afd190b2cfb233cceb`.
+- Deployed exact main SHA `d23daa9a6a68d118a75c33afd190b2cfb233cceb` from task worktree A after fetching `origin/main` (fetch operation `op_80bf94efae87aa0c8668333a`). Installation job `job_3b7ca997b2cb7e31dfb065cf`, operation `op_e109c7dfee8c0fefc43caae8`, succeeded with exit 0. Candidate build PASS, 27-tool candidate MCP acceptance PASS, canonical wrapper acceptance PASS. `tunnel_restart=DEFERRED`.
+- Installed on-disk files read back from Python:
+  - `native_managed_worktrees.py`: SHA-256 `804850745662e936518851d9f64fda65960c7c7a72eb0ddbd8a2313e85b9ef97`; exact per-user ssh-agent exclusion and `resolve_active_worktree` are present.
+  - `direct_ops_gateway.py`: SHA-256 `ea4a6a59cab476c6638f027842009aa243d0cfa376bf7acc941f8c6c7b7d4ad7`; task route and canonical recovery-root split are present.
+  - `direct_actions.py`: SHA-256 `02481aeece5be028a874f0bb2f74343c8ea03db940f94aed6a348435a5abee82`; recovery-root separation present.
+- The deployed module's live lifecycle integration was executed in a fresh temporary Git repository using the installed module path `/home/dev/.local/libexec/openai-codex-mcp/native_managed_worktrees.py`:
+  - Two independent work_ids `work_aaaaaaaaaaaaaaaaaaaaaaaa` and `work_bbbbbbbbbbbbbbbbbbbbbbbb` got distinct branches/worktrees from the same base `155141f02022ceb4dfe13d6c0821326de3ea2c31`.
+  - Each committed its own disjoint file.
+  - A real child Python process with cwd inside A caused the first finish to return `blocked/worktree_in_use` after integration; the owned A worktree was preserved.
+  - After that process exited, retry A finish returned `status=ok`, `merged=true`, `cleaned=true`.
+  - B then independently finished into the now-updated target and returned `status=ok`, `merged=true`, `cleaned=true`.
+  - Final assertions: both files on target, both worktrees removed, both temporary feature branches removed, target worktree clean. Job `job_8ad9045c246be9aee8c559d7`, operation `op_62bd0a35f8bfea9c07efa040`, exit 0.
+
+#### Runtime restart remains deliberately deferred
+
+The exact old Launcher job called out in the recovered work checkpoint, `60352f18-d0c1-4915-9773-e630dc9e4534`, appears in fleet activity as `model_status=done`, `execution=done`, `model_finished_at=2027-01-02T09:34:36.801Z`, `archived=true`. Its later reconciliation attempt expired before claim; the original task itself is already complete.
+
+A different live Mayak job is currently still model-started: `211b87af-5efe-4e9e-bb10-668523067be2` (persistent goal `vk-afisha-recovery`, model_started_at `09:44:38Z`). The updated runtime is installed on disk but the MCP tunnel has **not** been restarted after PR #204, to avoid interrupting this unrelated active task. Re-check its terminal status before restarting the tunnel. Other newly claimed persistent-goal jobs are preloaded with future `scheduled_at` and have not yet been delivered.
+
+#### Current verified status
+
+- [x] PR #203 merged/deployed: task-bound Direct Ops routes to exact task-owned checkout; recovery/idempotency remains canonical.
+- [x] Two independent live task work_ids route to distinct checkout paths and accept concurrent independent writes.
+- [x] Focused route/fail-closed/legacy/recovery/expected_head tests passed concurrently: A 13/13, B 13/13.
+- [x] PR #204 merged/deployed to disk with full CI 642 passed, 6 skipped.
+- [x] Installed-code E2E proves real active process blocks retirement, then A/B branches self-integrate sequentially and clean their owned worktrees in a clean temporary target.
+- [ ] Restart registered MCP tunnel only after the current Mayak active job is terminal; then read manifest/service/readiness and run a post-restart task-bound smoke.
+- [ ] Run full deployed pytest suite via a clean task-owned checkout after restart; expected no previous 7 lifecycle failures.
+- [ ] Retire the two real repository smoke receipts A/B only after the canonical repository target is back in a matching clean target-branch state. At present the canonical checkout remains intentionally dirty and on a different branch, so do not force cleanup or switch/reset it.
+- [ ] Close the overall incident only after post-restart routing and lifecycle acceptance; PR #202 remains the durable incident record.
+
+Evidence: PR #204 https://github.com/onedayonemasterpiece/codex-devcoveer-mcp/pull/204; CI run #241 https://github.com/onedayonemasterpiece/codex-devcoveer-mcp/actions/runs/53279898293; main merge `d23daa9a6a68d118a75c33afd190b2cfb233cceb`; install job `job_3b7ca997b2cb7e31dfb065cf`; live lifecycle E2E job `job_8ad9045c246be9aee8c559d7`.
