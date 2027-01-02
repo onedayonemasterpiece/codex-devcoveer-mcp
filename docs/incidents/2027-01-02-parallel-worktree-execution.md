@@ -178,3 +178,15 @@ The 512 MiB Source Handoff preflight is a local workspace-allocation limit, not 
 #### Updated current blocker and next action
 
 The local 512 MiB Source Handoff gate no longer blocks this implementation because the remote PR/CI path has been used. Keep the existing failed Source Handoff operation as preserved evidence; do not retry it or perform cleanup as a side effect of this code fix. The next step is to read run #232 to completion, correct any failures on this same feature branch, then review and merge only after tests pass. After merge, install/deploy exact main SHA and run a real two-work_id Launcher smoke proving distinct task-owned worktrees, concurrent writes/tests, correct receipts, and successful self-integration. The live smoke is not yet done.
+
+
+### 2027-01-02 08:52 UTC — final candidate CI passed
+
+- After adding an explicit regression for both `write_text` and `run_tool`, including a real two-repository Git fixture with distinct canonical/worktree HEADs, the PR branch advanced to `62038caf98a11fbed67d59e3d7770f694bbc71ac`.
+- New full CI run #234, id `53274596818`, job `164982962137`: **success**.
+- Exact pytest summary from the job log: `638 passed, 6 skipped, 1 warning in 24.63s`. The test step and dependency-install step both completed successfully.
+- First pre-extra-test CI run #232 also passed: `637 passed, 6 skipped, 1 warning in 23.97s`.
+- PR #203 branch comparison against exact main SHA `2afb4d7dde0417386d7e553196c61553cf406ede`: `ahead_by=6`, `behind_by=0`, merge base equals main. Changed files are the three runtime modules and two corresponding test modules.
+- Code PR is ready for review and has passing current-head CI. Next action: squash-merge only with expected head SHA `62038caf98a11fbed67d59e3d7770f694bbc71ac`; then install the exact merged main revision and validate runtime routing before attempting live concurrency.
+- Evidence: run `53274596818`; job `164982962137`; commit `62038caf98a11fbed67d59e3d7770f694bbc71ac`; compare `main:2afb4d7dde0417386d7e553196c61553cf406ede...chatgpt/fix-managed-worktree-directops-routing-20270102`.
+
