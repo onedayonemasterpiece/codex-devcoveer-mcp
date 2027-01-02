@@ -9,7 +9,7 @@ Distilled from repeated review returns on these projects. Most rejected PRs were
 
 ## 1. Before writing code: three answers
 
-Write these three lines into your plan (and later the PR description). If any is missing, stop and ask the task owner.
+Write these three lines into your plan (and later the PR description). If any is missing, do not make a speculative or out-of-scope edit: route the exact missing fact or scope gap to the delegated task owner or project Planner and continue any independent work. Ask the product owner only for an expressly reserved decision or a genuine change to product requirements, the user-visible contract, safety/access policy, credential authority, or spend. Routine implementation, integration, test, line-budget or dependency decomposition is not an owner gate.
 
 1. **Who notices, and how often.** A person and an action ("a reader of a book page waits 25 s on every page"). "More robust", "safer", "future-proof" are not answers.
 2. **The concrete failure or decision.** An observed defect (log, failing test, measured time, wrong answer) or an explicit owner decision. A theoretical scenario does not count.
@@ -50,7 +50,7 @@ Each needs, in the PR description, the failure it catches *and* why no existing 
 
 ## 5. Scope and size
 
-- **Do exactly the task.** Do not change product behaviour outside it, even by one line of an instruction or tool description: a changed answer language, an added "you may request more results" hint, a widened limit. Those are product decisions; put them in a separate PR with the owner's decision.
+- **Respect task scope; do not expand it unilaterally.** Do not implement out-of-scope changes or alter user-visible behavior. When an observed defect proves the assigned file set, interface, line budget or task boundary cannot deliver the already-approved product outcome, record the exact evidence and the smallest required scope delta; hand that delta to the delegated task owner or project Planner to amend the packet, split a bounded prerequisite, and use the normal task-dispatch/CAS process. This scope correction is an engineering/planning decision, not a product-owner gate. Request product-owner input only when the proposed change alters product requirements or the user-visible contract, crosses an express owner reservation, changes safety/access/credential authority, or requires spend authority. Do not continue coding until the corrected scope is explicitly recorded.
 - **Prefer subtraction.** When you touch an area, delete the dead branch, obsolete instruction and old test it leaves behind. A good fix often has a negative line count.
 - **Respect the line budget** in the task. If the correct fix does not fit, report the exact deficit and why. Do not silently exceed the budget, and do not shrink readability or provenance checks to meet it.
 - **Measure before optimising.** A performance change needs before/after numbers (query plan, timing, size) from the real path; a passing CI on a tiny fixture is not evidence of speed. A change that alters model answers (ranking, prompt, tool description) needs the project's question bank run before/after, not only green tests.
