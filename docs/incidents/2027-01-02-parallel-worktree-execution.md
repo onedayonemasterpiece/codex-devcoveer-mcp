@@ -257,3 +257,12 @@ This is not a Git conflict or writer lock. It is an overly broad process-scan cl
 - [ ] Reconcile and remove/retire only the session-owned managed smoke worktree records when target-state and manager lifecycle prove it safe. Preserve the two other pre-existing lanes.
 - [ ] Close incident only after all live lifecycle and integration gates pass.
 
+
+
+### 2027-01-02 09:42 UTC — ssh-agent exclusion corrected and CI retriggered
+
+- First PR #204 CI run #237 (`53279640995`) ran the full suite and reported `641 passed, 6 skipped, 1 failed`; the sole failure was the new positive test because my initial Python regex contained doubled backslashes. This was an implementation/test defect, not a pre-existing suite failure.
+- Corrected the regex literal in commit `d20f8596d03fa324a97d33a2145613ba1e5b747a`; PR #204 current head is that exact SHA. Verified GitHub PR metadata reports it current, branch is three commits ahead and zero behind main.
+- Fresh full Actions run #239 (`53279773511`) has started on the corrected head; current status is `in_progress`. Do not merge until this run returns success.
+- The process-scan diagnosis is now independently reproduced: only PID 2587 has inaccessible procfs state; its readable metadata confirms comm `ssh-agent`, cgroup `0::/user.slice/user-1001.slice/user@1001.service/app.slice/ssh-agent.service`, UID/loginuid 1001, sessionid 1. Its cwd/exe/fd are PermissionDenied and no target worktree path matched before the manager reported `worktree_in_use`.
+- After PR #204 CI success and merge/deploy, repeat the isolated create/commit/finish test and the active-checkout protection test. Full lifecycle suite must pass; preserve fail-closed behavior for all other process access errors.
