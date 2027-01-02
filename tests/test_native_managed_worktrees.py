@@ -681,10 +681,10 @@ def test_resolve_active_worktree_fails_closed_for_nonactive_receipt(repo):
 def test_transport_process_skips_only_exact_per_user_ssh_agent_unit(tmp_path: Path):
     proc = tmp_path / "2587"
     proc.mkdir()
-    (proc / "comm").write_text("ssh-agent\\n", encoding="utf-8")
+    (proc / "comm").write_text("ssh-agent\n", encoding="utf-8")
     (proc / "cgroup").write_text(
         f"0::/user.slice/user-{os.getuid()}.slice/"
-        f"user@{os.getuid()}.service/app.slice/ssh-agent.service\\n",
+        f"user@{os.getuid()}.service/app.slice/ssh-agent.service\n",
         encoding="utf-8",
     )
     assert manager._transport_process(proc, os.getuid()) is True
@@ -712,8 +712,8 @@ def test_transport_process_does_not_skip_other_processes_or_units(
 ):
     proc = tmp_path / "2588"
     proc.mkdir()
-    (proc / "comm").write_text(name + "\\n", encoding="utf-8")
+    (proc / "comm").write_text(name + "\n", encoding="utf-8")
     (proc / "cgroup").write_text(
-        group.format(uid=os.getuid()) + "\\n", encoding="utf-8",
+        group.format(uid=os.getuid()) + "\n", encoding="utf-8",
     )
     assert manager._transport_process(proc, os.getuid()) is False
