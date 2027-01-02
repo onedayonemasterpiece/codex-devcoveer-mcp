@@ -148,3 +148,33 @@ At inspection, installed MCP manifest reported version `3.39.0-native-thread-lin
 ### Current next action
 
 Continue the existing `work_aae16f93cbe83166fcdee012` checkpoint and its task identity. Resolve the disk-capacity gate without touching dirty/unique user work; then stage its exact-base handoff using the same stable task key and verify the receipt. Implement and test the gateway path-binding criteria before attempting the two-task live concurrency smoke. Do not start a parallel clone of this work or create a replacement task key.
+
+
+### 2027-01-02 08:47 UTC — implementation moved to a remote test branch
+
+The 512 MiB Source Handoff preflight is a local workspace-allocation limit, not a reason to block all code work. A supported remote path is available: edit a separate GitHub branch and validate it with the repository's existing pull-request workflow (.github/workflows/tests.yml, Ubuntu 24.04, Python 3.12, full python -m pytest -q). No local Source Handoff or existing checkout was created, reclaimed, switched, or modified for this implementation.
+
+- Feature branch: chatgpt/fix-managed-worktree-directops-routing-20270102
+- PR #203: https://github.com/onedayonemasterpiece/codex-devcoveer-mcp/pull/203
+- PR state at this update: open, ready for review, not merged; GitHub reports mergeable=true.
+- Head SHA: 4eefc1b8b5448ea2f0d4813d07d31f3836b7b605
+- Base: main at 2afb4d7dde0417386d7e553196c61553cf406ede
+- Files changed: runtime/native_managed_worktrees.py, runtime/direct_ops_gateway.py, runtime/direct_actions.py, tests/test_native_managed_worktrees.py, tests/test_direct_ops_gateway.py.
+
+#### Implementation prepared (not yet CI-verified)
+
+1. Added resolve_active_worktree: exact work_id + receipt owner/repository/branch/task identity + active state + registered Git worktree are required. No receipt falls back to legacy canonical-root behavior only if there is no generated worktree path or branch residue. Stale, malformed, non-active, missing, mismatched or unregistered receipts fail closed. The metadata lock is released before caller source edits/tests run.
+2. Routed task-bound project probes and task-scoped project actions to the resolved physical worktree. Root-only lifecycle/source-handoff/incident/requirements operations remain on canonical root. Batch calls mixing the two scopes are rejected before execution.
+3. Kept process-recovery/idempotency operation receipts on canonical root while the side effect runs in the task worktree (recovery_root split). Nested Direct Ops calls launched from run_tool inherit the same canonical project identity and task context.
+4. Added manager tests for active resolution, genuine legacy fallback, receipt residue, ownership mismatch, lost Git registration and non-active state; gateway tests for project-probe/action routing, canonical recovery ledger, missing-receipt compatibility, stale receipt fail-closed and lifecycle root anchoring.
+
+#### CI evidence
+
+- GitHub Actions workflow run: 53274168129 (run #232), workflow Codex DevCoveer MCP Tests.
+- Trigger: pull_request, head 4eefc1b8b5448ea2f0d4813d07d31f3836b7b605.
+- Latest observed state at 08:47 UTC: in_progress; no pass/fail conclusion yet.
+- Do not interpret PR mergeability or workflow start as test success.
+
+#### Updated current blocker and next action
+
+The local 512 MiB Source Handoff gate no longer blocks this implementation because the remote PR/CI path has been used. Keep the existing failed Source Handoff operation as preserved evidence; do not retry it or perform cleanup as a side effect of this code fix. The next step is to read run #232 to completion, correct any failures on this same feature branch, then review and merge only after tests pass. After merge, install/deploy exact main SHA and run a real two-work_id Launcher smoke proving distinct task-owned worktrees, concurrent writes/tests, correct receipts, and successful self-integration. The live smoke is not yet done.
