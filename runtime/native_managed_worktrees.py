@@ -27,7 +27,8 @@ THREAD_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-
 WORK_ID_RE = re.compile(r"^work_[0-9a-f]{24}$")
 PROJECT_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,80}$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-MAX_ACTIVE_PER_PROJECT = 12
+# Bounded resource-safety ceiling, not a writer or integration lock.
+MAX_ACTIVE_PER_PROJECT = 32
 # Only adopt explicitly addressed, already registered repository worktrees.
 # The caller cannot give us an arbitrary path to clone, move or delete.
 ADOPT_ROOTS = (
@@ -448,7 +449,20 @@ def _retire_integrated(
     """Safely finish an already merged lifecycle, even after a process crash."""
     if record.get("state") != "integrated" or record.get("feature_head") != expected_head:
         return _blocked(record, "integration_receipt_mismatch")
-    target_commit = _git(root, "rev-parse", f"refs/heads/{record['target_branch']}",
+    local_ref = f"refs/heads/{record['target_branch']}"
+    remote_ref = f"refs/remotes/origin/{record['target_branch']}"
+    integration_ref = record.get("integration_ref") or local_ref
+    if integration_ref not in {local_ref, remote_ref}:
+        return _blocked(record, "integration_ref_denied")
+    if integration_ref == remote_ref:
+        fetched = _git(
+            root, "fetch", "--no-tags", "origin",
+            f"+refs/heads/{record['target_branch']}:{remote_ref}",
+            check=False, timeout=90,
+        )
+        if fetched.returncode != 0:
+            return _blocked(record, "remote_target_fetch_failed")
+    target_commit = _git(root, "rev-parse", integration_ref,
                          check=False).stdout.strip()
     if SHA_RE.fullmatch(target_commit) is None or _git(
         root, "merge-base", "--is-ancestor", expected_head, target_commit,
@@ -474,10 +488,24 @@ def _retire_integrated(
                             integrated=True, integrated_head=target_commit)
     elif _registered(root, worktree):
         return _blocked(record, "missing_worktree_still_registered")
+    branch_ref = f"refs/heads/{branch}"
     ref_exists = _git(root, "show-ref", "--verify", "--quiet",
-                      f"refs/heads/{branch}", check=False).returncode == 0
+                      branch_ref, check=False).returncode == 0
     if ref_exists:
-        retired = _git(root, "branch", "-d", "--", branch, check=False)
+        if integration_ref == remote_ref:
+            branch_head = _git(root, "rev-parse", branch_ref, check=False).stdout.strip().lower()
+            if branch_head != expected_head:
+                return _blocked(record, "branch_head_changed",
+                                integrated=True, integrated_head=target_commit)
+            listed = _git(root, "worktree", "list", "--porcelain", check=False)
+            if re.search(rf"(?m)^branch {re.escape(branch_ref)}$", listed.stdout):
+                return _blocked(record, "branch_in_use_elsewhere",
+                                integrated=True, integrated_head=target_commit)
+            # Remote ancestry was proved above. Delete only the exact old local ref;
+            # do not require the unrelated canonical checkout to contain this commit.
+            retired = _git(root, "update-ref", "-d", branch_ref, expected_head, check=False)
+        else:
+            retired = _git(root, "branch", "-d", "--", branch, check=False)
         if retired.returncode != 0:
             return _blocked(record, "branch_retirement_failed",
                             integrated=True, integrated_head=target_commit)
@@ -599,7 +627,7 @@ def managed_worktree(root: Path, project: str, action: dict[str, Any]) -> dict[s
             if mode == "status":
                 return _public(record, cleanup_pending=True,
                                worktree_exists=worktree.is_dir())
-            if mode != "finish" or not isinstance(expected, str) or not SHA_RE.fullmatch(expected):
+            if mode not in {"finish", "remote_finish"} or not isinstance(expected, str) or not SHA_RE.fullmatch(expected):
                 raise ProbeError("invalid_input", "integrated cleanup requires expected_head", status="denied")
             return _retire_integrated(root, worktree, marker, branch, record, expected)
         if worktree.is_symlink() or not worktree.is_dir() or not _registered(root, worktree):
@@ -610,8 +638,8 @@ def managed_worktree(root: Path, project: str, action: dict[str, Any]) -> dict[s
         if mode == "status":
             return _public(record, head=current, dirty=_dirty(worktree, include_ignored=True),
                            target_head=_head(root), target_dirty=_dirty(root))
-        if mode != "finish":
-            raise ProbeError("invalid_input", "supported modes are create/adopt/status/finish")
+        if mode not in {"finish", "remote_finish"}:
+            raise ProbeError("invalid_input", "supported modes are create/adopt/status/finish/remote_finish")
         expected = action.get("expected_head")
         if not isinstance(expected, str) or not SHA_RE.fullmatch(expected):
             raise ProbeError("invalid_input", "finish requires exact expected_head", status="denied")
@@ -623,6 +651,26 @@ def managed_worktree(root: Path, project: str, action: dict[str, Any]) -> dict[s
             return _blocked(record, "worktree_in_use")
         if _git(root, "merge-base", "--is-ancestor", record["base_sha"], current, check=False).returncode != 0:
             return _blocked(record, "branch_history_rewritten")
+        if mode == "remote_finish":
+            remote_ref = f"refs/remotes/origin/{record['target_branch']}"
+            fetched = _git(
+                root, "fetch", "--no-tags", "origin",
+                f"+refs/heads/{record['target_branch']}:{remote_ref}",
+                check=False, timeout=90,
+            )
+            if fetched.returncode != 0:
+                return _blocked(record, "remote_target_fetch_failed")
+            remote_head = _git(root, "rev-parse", remote_ref, check=False).stdout.strip().lower()
+            if SHA_RE.fullmatch(remote_head) is None or _git(
+                root, "merge-base", "--is-ancestor", current, remote_head, check=False
+            ).returncode != 0:
+                return _blocked(record, "remote_not_integrated", remote_target_head=remote_head or None)
+            record["state"] = "integrated"
+            record["feature_head"] = current
+            record["integrated_head"] = remote_head
+            record["integration_ref"] = remote_ref
+            _save(marker, record)
+            return _retire_integrated(root, worktree, marker, branch, record, current)
         if _branch(root) != record["target_branch"]:
             return _blocked(record, "target_branch_changed")
         if _dirty(root):
@@ -670,12 +718,24 @@ def policy_prompt(access: str | None, task_ref: str) -> str:
         "This returns exact worktree path, feature branch and target branch.\n"
         "- Make changes and run tests inside that worktree, without editing the canonical "
         "checkout or other agents' worktrees. Commit only the tested intended changes.\n"
-        "- After successful tests call managed_worktree mode=finish with the SAME "
-        "task_ref and expected_head=verified feature HEAD. This integrates into the "
-        "original target branch when its checkout is clean, then removes only this "
-        "owned worktree and merged temporary branch. No force deletion.\n"
-        "- If target is dirty, histories conflict, tests fail, an agent is active or "
-        "cleanup is unsafe: preserve the worktree and commits. Report exact path, branch "
-        "and blocker; resume that lifecycle later. Never claim completion or abandon it.\n"
+        "- After local tests pass, commit in the task worktree, then push only that "
+        "branch with git_push_existing(remote=origin, branch=<returned branch>, "
+        "expected_sha=<exact feature HEAD>). Create/reuse a PR with github_pr_create "
+        "using that exact head SHA and target_branch as base.\n"
+        "- Before merging, inspect github_status(pr=<PR number>) for checks on the "
+        "exact head SHA. Wait while any check is queued/in progress; do not merge on a "
+        "failure or unknown result. Merge with github_pr_merge(method=merge, "
+        "expected_head_sha=<same SHA>, expected_base=<target_branch>). Use merge commits "
+        "so the exact tested feature commit remains an ancestor of target.\n"
+        "- Only after GitHub confirms the PR is MERGED call managed_worktree "
+        "mode=remote_finish with the SAME task_ref and expected_head=<feature SHA>. "
+        "This verifies that origin/<target_branch> contains that exact commit before "
+        "removing only this owned clean/inactive worktree and its local branch. It does "
+        "not switch or write the canonical checkout.\n"
+        "- If checks fail, PR merge conflicts, origin has not advanced, or cleanup is "
+        "unsafe, preserve the branch/worktree and report the exact blocker. Refresh the "
+        "base, resolve/rebase in this task worktree, rerun affected tests, push the new "
+        "exact SHA and update/reuse the PR. No force deletion or force push. Never "
+        "discard the task or claim completion before remote_finish succeeds.\n"
         "- Do not create manual unregistered clones/worktrees and do not prune unrelated ones.\n"
     )
