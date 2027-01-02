@@ -14,16 +14,16 @@ The lifecycle must reduce operator work, not add mandatory bookkeeping.
 - Dirty state is never automatically deleted because it is old, even when its files appear to match the current default branch.
 - No cron, background daemon, per-task approval, archive, or extra virtualenv is introduced.
 
-## Task-keyed revision migration
+## Task identity and attempt workspaces
 
-A stable Launcher/Direct Ops task key is stored only as a SHA-256 binding in handoff metadata. When the task's base moves, do not invent a second task key or overwrite the old handoff. Use the typed `migrate_source_handoff` action from the canonical repository:
+A logical `task` key and a physical `workspace_key` have different jobs:
 
-- Supply the exact source handoff ID, same task key, exact original source HEAD, freshly fetched default-ref HEAD, exact changed-path whitelist, and SHA-256 for every whitelisted file.
-- The migration refuses active or unreadable source worktrees, path-set drift, symlinks, file-hash drift, a target SHA that is not the current default-ref HEAD, and patches that do not apply cleanly.
-- It captures only the declared paths, stages them on the exact new base, and creates a successor revision bound to the same opaque task-key hash. The predecessor remains intact and records the successor ID.
-- Repeating the same migration is idempotent. Ordinary `stage_source_handoff` calls with the same task key resolve to the latest linked revision. A different successor cannot be created from a predecessor that already has one; continue from the current successor instead.
-
-This is a transfer of an exact patch, not a rebase of the old worktree and not a cleanup operation. Old dirty candidates remain available as rollback evidence until independently reviewed.
+- `task` is the stable logical task identity, such as the canonical RKB Task ID. Keep it unchanged across retries and fresh starts.
+- `workspace_key` identifies one physical attempt/branch lineage. Reuse it only while continuing that same attempt. Do not bind one permanent task key to one forever-workspace.
+- When a predecessor is stale, drifted, dirty or simply more expensive to recover than starting from the latest default-ref commit, stage a new attempt with the same `task` and a new `workspace_key`. The new attempt starts from the exact current default-ref SHA; the predecessor remains intact and does not need migration, release, inventory or cleanup first.
+- This uses the existing deterministic `stage_source_handoff` mechanism. A different workspace key creates a separate handoff while preserving the logical task identity. A same-key retry with changed base/patch remains a collision by design: that key still identifies the original attempt.
+- `migrate_source_handoff` is an optional exact-patch transfer for the case where preserving the predecessor's specific changes is demonstrably cheaper than a clean implementation. It is not the normal retry path or a prerequisite for progress.
+- Never delete, reset, overwrite or silently abandon the predecessor. Preserve its dirty/untracked changes as evidence; clean up only that exact handoff after its own changes have been accepted and its cleanup proof passes.
 
 ## Independent task integration
 
