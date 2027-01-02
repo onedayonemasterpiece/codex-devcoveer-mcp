@@ -525,3 +525,78 @@ def test_project_action_recovery_root_separates_ledger_from_execution_root(
         "plane": "project_action",
         "execution_root": str(worktree),
     }
+
+
+def test_gateway_routes_write_and_run_tool_to_worktree_and_checks_expected_head_there(
+    monkeypatch, tmp_path: Path,
+):
+    import subprocess
+
+    canonical = tmp_path / "canonical"
+    worktree = tmp_path / "task-worktree"
+
+    def init_repo(root: Path, filename: str, content: str) -> str:
+        root.mkdir()
+        subprocess.run(["/usr/bin/git", "-C", str(root), "init", "-q", "-b", "main"], check=True)
+        subprocess.run(["/usr/bin/git", "-C", str(root), "config", "user.name", "Fixture"], check=True)
+        subprocess.run(["/usr/bin/git", "-C", str(root), "config", "user.email", "fixture@example.invalid"], check=True)
+        (root / filename).write_text(content, encoding="utf-8")
+        subprocess.run(["/usr/bin/git", "-C", str(root), "add", filename], check=True)
+        subprocess.run(["/usr/bin/git", "-C", str(root), "commit", "-qm", "Initial"], check=True)
+        return subprocess.run(
+            ["/usr/bin/git", "-C", str(root), "rev-parse", "HEAD"],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    canonical_head = init_repo(canonical, "canonical.txt", "canonical bytes\n")
+    worktree_head = init_repo(worktree, "task.txt", "task bytes\n")
+    assert canonical_head != worktree_head
+
+    _bind_task_context(monkeypatch)
+    monkeypatch.setattr(
+        gateway, "resolve_active_worktree",
+        lambda root, project, work_id: str(worktree),
+    )
+    seen = []
+
+    async def verify_expected_head_on_execution_root(
+        root, project, action, receipt_surface="typed", recovery_root=None,
+    ):
+        await actions._guard_expected_head(Path(root), action)
+        seen.append({
+            "root": root,
+            "project": project,
+            "action": action,
+            "recovery_root": recovery_root,
+        })
+        return {"status": "ok"}
+
+    monkeypatch.setattr(gateway, "run_project_action", verify_expected_head_on_execution_root)
+
+    for operation, payload in (
+        ("write_text", {
+            "path": "new-feature.py", "content": "pass\n",
+            "expected_head": worktree_head,
+        }),
+        ("run_tool", {
+            "tool": "pytest", "path": "tests/test_feature.py",
+            "args": ["-q"], "timeout_seconds": 30,
+            "expected_head": worktree_head,
+        }),
+    ):
+        result = run(gateway.run_direct_ops_v2(
+            str(canonical), "p", "project_action", operation,
+            {"work_id": TASK_WORK_ID, **payload},
+        ))
+        assert result["status"] == "ok"
+
+    assert [item["root"] for item in seen] == [str(worktree), str(worktree)]
+    assert [item["recovery_root"] for item in seen] == [str(canonical), str(canonical)]
+    assert [item["action"]["kind"] for item in seen] == ["write_text", "run_tool"]
+    assert subprocess.run(
+        ["/usr/bin/git", "-C", str(canonical), "rev-parse", "HEAD"],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip() == canonical_head
+    assert (canonical / "canonical.txt").read_text(encoding="utf-8") == "canonical bytes\n"
+    assert (canonical / "new-feature.py").exists() is False
+    assert (worktree / "new-feature.py").exists() is False
