@@ -112,3 +112,22 @@ existing one is sound. Integration via `finish`
 requires a clean original target checkout; when another agent has uncommitted
 changes, the adopted copy and all its commits are preserved. The owner must
 not be told that a merge or cleanup succeeded when it was blocked.
+
+## Parallel ownership and self-integration
+
+A repository-wide single-writer reservation is not required. Each independent
+implementation task owns its own managed worktree and branch; tasks may write,
+run focused tests and prepare commits concurrently. The executor identity is
+either the verified native thread UUID or the exact gateway-bound DevCoveer
+`work_id` for Launcher/Direct Ops work. The latter is accepted only when it
+matches the checkpoint bound to this physical repository.
+
+The task owner is also allowed to integrate its own branch. Before integration,
+fetch the current default branch, rebase or otherwise update the isolated branch,
+inspect the exact diff, rerun affected tests, then push and create/update a PR.
+When CI and branch protection allow, that same task can merge its own PR. The
+target-branch update is serialized by GitHub/Git; source edits and tests are not.
+A dedicated integrator or merge queue can be added when throughput or policy
+requires it, but it is not a mandatory role and must not become a global
+source-writer lock. Never let a task bypass review/CI or force-push over a
+concurrent update.

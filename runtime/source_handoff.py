@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import tempfile
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from requirements_guard import patch_touches_requirements
@@ -134,6 +134,89 @@ def _handoff_id(
         identity = f"{project_id}\0workspace-key\0{workspace_key_sha256}"
     digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
     return f"src_{digest[:24]}"
+
+
+def _handoff_revision_id(
+    project_id: str,
+    workspace_key_sha256: str,
+    predecessor_id: str,
+    base_sha: str,
+    patch_sha256: str,
+) -> str:
+    if HANDOFF_ID_RE.fullmatch(predecessor_id) is None:
+        raise SourceHandoffError("invalid predecessor handoff id")
+    identity = (
+        f"{project_id}\0workspace-key-revision\0{workspace_key_sha256}"
+        f"\0{predecessor_id}\0{base_sha}\0{patch_sha256}"
+    )
+    return f"src_{hashlib.sha256(identity.encode('utf-8')).hexdigest()[:24]}"
+
+
+def _resolve_workspace_key_head(
+    handoff_root: Path,
+    initial_id: str,
+    project_id: str,
+    workspace_key_sha256: str,
+) -> str:
+    current = initial_id
+    visited: set[str] = set()
+    for _ in range(32):
+        if current in visited:
+            raise SourceHandoffError("workspace-key revision lineage contains a cycle")
+        visited.add(current)
+        handoff_dir = handoff_root / current
+        if not handoff_dir.exists():
+            if current == initial_id:
+                return current
+            raise SourceHandoffError("workspace-key successor handoff is missing")
+        meta = _read_meta(handoff_dir)
+        if (
+            meta.get("id") != current
+            or meta.get("projectId") != project_id
+            or meta.get("workspaceKeySha256") != workspace_key_sha256
+        ):
+            raise SourceHandoffError("workspace-key revision lineage identity mismatch")
+        successor = meta.get("successorHandoffId")
+        if successor is None:
+            return current
+        if not isinstance(successor, str) or HANDOFF_ID_RE.fullmatch(successor) is None:
+            raise SourceHandoffError("workspace-key successor handoff id is invalid")
+        current = successor
+    raise SourceHandoffError("workspace-key revision lineage exceeds the safe depth")
+
+
+def _link_handoff_revision(
+    handoff_root: Path,
+    predecessor_id: str,
+    successor_id: str,
+    *,
+    project_id: str,
+    workspace_key_sha256: str,
+) -> None:
+    predecessor_dir = handoff_root / predecessor_id
+    predecessor = _read_meta(predecessor_dir)
+    if (
+        predecessor.get("id") != predecessor_id
+        or predecessor.get("projectId") != project_id
+        or predecessor.get("workspaceKeySha256") != workspace_key_sha256
+    ):
+        raise SourceHandoffError("revision predecessor is not owned by this task")
+    existing = predecessor.get("successorHandoffId")
+    if existing is not None and existing != successor_id:
+        raise SourceHandoffError("task handoff already has a different successor revision")
+    successor = _read_meta(handoff_root / successor_id)
+    if (
+        successor.get("id") != successor_id
+        or successor.get("projectId") != project_id
+        or successor.get("workspaceKeySha256") != workspace_key_sha256
+        or successor.get("revisionParentId") != predecessor_id
+    ):
+        raise SourceHandoffError("successor revision does not match the predecessor lineage")
+    if existing == successor_id:
+        return
+    predecessor["successorHandoffId"] = successor_id
+    predecessor["successorLinkedAt"] = _now()
+    _atomic_json(predecessor_dir / "meta.json", predecessor)
 
 
 def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
@@ -554,6 +637,7 @@ def _existing_result(
     base_sha: str,
     patch_sha256: str,
     workspace_key_sha256: str | None,
+    revision_parent_id: str | None = None,
 ) -> dict[str, Any] | None:
     if not handoff_dir.exists():
         return None
@@ -576,6 +660,8 @@ def _existing_result(
             raise SourceHandoffError("workspace key collision: base SHA mismatch")
         if meta.get("patchSha256") != patch_sha256:
             raise SourceHandoffError("workspace key collision: patch SHA mismatch")
+        if revision_parent_id is not None and meta.get("revisionParentId") != revision_parent_id:
+            raise SourceHandoffError("workspace key revision predecessor mismatch")
     workspace = Path(str(meta.get("worktree", "")))
     expected_workspace = (handoff_dir / "worktree").resolve()
     if workspace.resolve() != expected_workspace or not workspace.is_dir():
@@ -613,6 +699,7 @@ def stage_source_handoff(
     *,
     root: str | Path | None = None,
     workspace_key: str | None = None,
+    revision_parent_id: str | None = None,
 ) -> dict[str, Any]:
     """Materialize a Git patch in an isolated detached worktree.
 
@@ -652,7 +739,33 @@ def stage_source_handoff(
         raise
 
     handoff_root = _root(root)
-    handoff_id = _handoff_id(project_id, base, expected_patch_sha, workspace_key_digest)
+    if revision_parent_id is not None:
+        if workspace_key_digest is None:
+            raise SourceHandoffError("revision migration requires a stable workspace key")
+        if HANDOFF_ID_RE.fullmatch(revision_parent_id) is None:
+            raise SourceHandoffError("invalid revision predecessor handoff id")
+        predecessor = _read_meta(handoff_root / revision_parent_id)
+        if (
+            predecessor.get("id") != revision_parent_id
+            or predecessor.get("projectId") != project_id
+            or predecessor.get("workspaceKeySha256") != workspace_key_digest
+        ):
+            raise SourceHandoffError("revision predecessor is not owned by this task")
+        handoff_id = _handoff_revision_id(
+            project_id, workspace_key_digest, revision_parent_id, base, expected_patch_sha
+        )
+        linked_successor = predecessor.get("successorHandoffId")
+        if linked_successor is not None and linked_successor != handoff_id:
+            raise SourceHandoffError(
+                "task handoff already has a successor; migrate from the current successor instead"
+            )
+    else:
+        handoff_id = _handoff_id(project_id, base, expected_patch_sha, workspace_key_digest)
+        if workspace_key_digest is not None:
+            initial_id = handoff_id
+            handoff_id = _resolve_workspace_key_head(
+                handoff_root, initial_id, project_id, workspace_key_digest
+            )
     handoff_dir = handoff_root / handoff_id
     workspace = handoff_dir / "worktree"
 
@@ -664,6 +777,7 @@ def stage_source_handoff(
             base_sha=base,
             patch_sha256=expected_patch_sha,
             workspace_key_sha256=workspace_key_digest,
+            revision_parent_id=revision_parent_id,
         )
     except SourceHandoffError as exc:
         # Explicit handoff validation errors occur before lastUsedAt is written.
@@ -683,6 +797,11 @@ def stage_source_handoff(
             pass
         raise
     if reused is not None:
+        if revision_parent_id is not None and workspace_key_digest is not None:
+            _link_handoff_revision(
+                handoff_root, revision_parent_id, handoff_id,
+                project_id=project_id, workspace_key_sha256=workspace_key_digest,
+            )
         return reused
 
     auto_cleanup: dict[str, Any] | None = None
@@ -758,7 +877,16 @@ def stage_source_handoff(
         }
         if workspace_key_digest is not None:
             meta["workspaceKeySha256"] = workspace_key_digest
+        if revision_parent_id is not None:
+            predecessor_meta = _read_meta(handoff_root / revision_parent_id)
+            meta["revisionParentId"] = revision_parent_id
+            meta["revisionRootId"] = predecessor_meta.get("revisionRootId") or revision_parent_id
         _atomic_json(handoff_dir / "meta.json", meta)
+        if revision_parent_id is not None and workspace_key_digest is not None:
+            _link_handoff_revision(
+                handoff_root, revision_parent_id, handoff_id,
+                project_id=project_id, workspace_key_sha256=workspace_key_digest,
+            )
         result = {
             "handoffId": handoff_id,
             "project": f"handoff:{handoff_id}",
@@ -857,6 +985,219 @@ def stage_source_handoff(
         except Exception:
             pass
         raise
+
+
+def _handoff_relative_path(value: str) -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or len(value) > 500
+        or any(ord(char) < 32 for char in value)
+        or "\x00" in value
+        or "\\" in value
+    ):
+        raise SourceHandoffError("invalid migration path")
+    candidate = PurePosixPath(value)
+    if not candidate.parts or candidate.is_absolute() or any(part in {"", ".", ".."} for part in candidate.parts):
+        raise SourceHandoffError("migration paths must be normalized repository-relative paths")
+    normalized = candidate.as_posix()
+    if normalized != value:
+        raise SourceHandoffError("migration paths must use normalized POSIX separators")
+    return normalized
+
+
+def migrate_source_handoff(
+    project_root: str | Path,
+    project_id: str,
+    source_handoff_id: str,
+    workspace_key: str,
+    base_sha: str,
+    expected_source_head: str,
+    paths: list[str],
+    expected_file_sha256: dict[str, str],
+    *,
+    root: str | Path | None = None,
+    expected_patch_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Move one task-keyed handoff revision onto a fresh base without mutating its source.
+
+    The source is preserved as an immutable predecessor. Only the exact declared
+    changed-path set is captured, each file is pinned by SHA-256, and the new
+    detached handoff is linked to the same opaque workspace-key hash.
+    """
+    project = _project_root(project_root)
+    base = _validate_sha(base_sha, SHA1_RE, "base sha")
+    source_head_expected = _validate_sha(expected_source_head, SHA1_RE, "source head")
+    key_digest = _workspace_key_sha256(workspace_key)
+    if key_digest is None:
+        raise SourceHandoffError("handoff migration requires a stable workspace key")
+    if HANDOFF_ID_RE.fullmatch(source_handoff_id) is None:
+        raise SourceHandoffError("invalid source handoff id")
+    if not isinstance(paths, list) or not paths or len(paths) > 16:
+        raise SourceHandoffError("migration requires between one and sixteen explicit paths")
+    normalized_paths = [_handoff_relative_path(path) for path in paths]
+    if len(set(normalized_paths)) != len(normalized_paths):
+        raise SourceHandoffError("migration paths must be unique")
+    if not isinstance(expected_file_sha256, dict) or set(expected_file_sha256) != set(normalized_paths):
+        raise SourceHandoffError("expected file hashes must exactly cover the migration paths")
+    expected_hashes = {
+        path: _validate_sha(value, SHA256_RE, f"file SHA-256 for {path}")
+        for path, value in expected_file_sha256.items()
+    }
+    expected_patch = (
+        _validate_sha(expected_patch_sha256, SHA256_RE, "patch SHA-256")
+        if expected_patch_sha256 is not None else None
+    )
+
+    handoff_root = _root(root)
+    source_dir = handoff_root / source_handoff_id
+    source_meta = _read_meta(source_dir)
+    if (
+        source_meta.get("id") != source_handoff_id
+        or source_meta.get("projectId") != project_id
+        or source_meta.get("workspaceKeySha256") != key_digest
+    ):
+        raise SourceHandoffError("source handoff is not bound to this project and task key")
+    source_workspace = Path(str(source_meta.get("worktree", "")))
+    expected_workspace = (source_dir / "worktree").resolve()
+    if (
+        source_workspace.resolve() != expected_workspace
+        or not source_workspace.is_dir()
+        or source_workspace.is_symlink()
+        or not _same_repository(project, source_workspace)
+    ):
+        raise SourceHandoffError("source handoff worktree is missing, unsafe, or belongs to another repository")
+
+    source_head = _run_git(source_workspace, ["rev-parse", "HEAD"]).stdout.decode().strip()
+    if source_head != source_head_expected or source_meta.get("baseSha") != source_head:
+        raise SourceHandoffError("source handoff HEAD does not match the pinned original base")
+    process_targets, process_scan_complete = _process_targets()
+    if not process_scan_complete:
+        raise SourceHandoffError("source handoff process scan is incomplete; migration is refused")
+    if _active_under(source_workspace, process_targets):
+        raise SourceHandoffError("source handoff is active; migration is refused until it is released")
+
+    tracked, untracked = _change_sets(source_workspace)
+    changed_paths = sorted(set(tracked) | set(untracked))
+    if changed_paths != sorted(normalized_paths):
+        raise SourceHandoffError(
+            "source handoff changed-path set does not exactly match the migration whitelist: "
+            + json.dumps(changed_paths, ensure_ascii=False)
+        )
+
+    source_root = source_workspace.resolve(strict=True)
+    for rel in normalized_paths:
+        path = source_root.joinpath(*PurePosixPath(rel).parts)
+        cursor = path
+        while cursor != source_root:
+            if cursor.is_symlink():
+                raise SourceHandoffError(f"migration path traverses a symlink: {rel}")
+            cursor = cursor.parent
+        resolved_path = path.resolve(strict=True)
+        if not resolved_path.is_relative_to(source_root) or not path.is_file():
+            raise SourceHandoffError(f"migration path is not a regular in-worktree file: {rel}")
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        if digest != expected_hashes[rel]:
+            raise SourceHandoffError(f"source file SHA-256 changed: {rel}")
+
+    tracked_paths = [path for path in normalized_paths if path in tracked]
+    untracked_paths = [path for path in normalized_paths if path in untracked]
+    patch_parts: list[bytes] = []
+    if tracked_paths:
+        tracked_patch = _run_git(
+            source_workspace,
+            [
+                "diff", "--binary", "--no-ext-diff", "--no-textconv",
+                source_head, "--", *tracked_paths,
+            ],
+            timeout=60,
+        ).stdout
+        if tracked_patch:
+            patch_parts.append(tracked_patch)
+    for rel in untracked_paths:
+        encoded = _run_git(
+            source_workspace,
+            [
+                "diff", "--no-index", "--binary", "--no-ext-diff", "--no-textconv",
+                "--", "/dev/null", rel,
+            ],
+            check=False,
+            timeout=30,
+        )
+        if encoded.returncode not in (0, 1):
+            raise SourceHandoffError(f"could not encode untracked migration path: {rel}")
+        if encoded.stdout:
+            patch_parts.append(encoded.stdout)
+
+    patch_bytes = b"".join(patch_parts)
+    if not patch_bytes:
+        raise SourceHandoffError("source handoff migration produced an empty patch")
+    patch_sha = hashlib.sha256(patch_bytes).hexdigest()
+    if expected_patch is not None and patch_sha != expected_patch:
+        raise SourceHandoffError("captured migration patch SHA-256 does not match the expected value")
+    if patch_touches_requirements(patch_bytes):
+        raise SourceHandoffError("requirements contract changes cannot be migrated through Source Handoff")
+
+    # Revalidate the source after patch encoding to close the preflight/read race.
+    verified_head = _run_git(source_workspace, ["rev-parse", "HEAD"]).stdout.decode().strip()
+    verified_tracked, verified_untracked = _change_sets(source_workspace)
+    if verified_head != source_head or sorted(set(verified_tracked) | set(verified_untracked)) != changed_paths:
+        raise SourceHandoffError("source handoff changed while its migration patch was being captured")
+    for rel in normalized_paths:
+        path = source_root.joinpath(*PurePosixPath(rel).parts)
+        if path.is_symlink() or not path.is_file():
+            raise SourceHandoffError(f"migration path changed during capture: {rel}")
+        if hashlib.sha256(path.read_bytes()).hexdigest() != expected_hashes[rel]:
+            raise SourceHandoffError(f"source file changed during capture: {rel}")
+    process_targets, process_scan_complete = _process_targets()
+    if not process_scan_complete or _active_under(source_workspace, process_targets):
+        raise SourceHandoffError("source handoff became active or process scan became incomplete during migration")
+
+    base_exists = _run_git(project, ["cat-file", "-e", f"{base}^{{commit}}"], check=False)
+    if base_exists.returncode != 0:
+        raise SourceHandoffError("fresh target base commit is not available in the canonical repository")
+    default_ref = _default_ref(project)
+    if default_ref is None:
+        raise SourceHandoffError("canonical repository has no verified default ref for handoff migration")
+    default_head = _run_git(project, ["rev-parse", default_ref]).stdout.decode().strip()
+    if default_head != base:
+        raise SourceHandoffError(
+            "migration base must equal the exact fetched default-ref HEAD; fetch main and retry"
+        )
+
+    revision_id = _handoff_revision_id(
+        project_id, key_digest, source_handoff_id, base, patch_sha
+    )
+    successor = source_meta.get("successorHandoffId")
+    if successor is not None and successor != revision_id:
+        raise SourceHandoffError(
+            "source handoff already has a different successor; continue from its current successor"
+        )
+
+    staged = stage_source_handoff(
+        project,
+        project_id,
+        base,
+        patch_bytes,
+        patch_sha,
+        root=handoff_root,
+        workspace_key=workspace_key,
+        revision_parent_id=source_handoff_id,
+    )
+    return {
+        "status": "ok",
+        "action": "migrate_source_handoff",
+        "sourceHandoffId": source_handoff_id,
+        "successorHandoffId": staged["handoffId"],
+        "project": staged["project"],
+        "sourceHead": source_head,
+        "baseSha": base,
+        "patchSha256": patch_sha,
+        "fileSha256": expected_hashes,
+        "changedFiles": staged.get("changedFiles", []),
+        "reused": staged.get("reused", False),
+        "sourcePreserved": True,
+    }
 
 
 def resolve_source_handoff(

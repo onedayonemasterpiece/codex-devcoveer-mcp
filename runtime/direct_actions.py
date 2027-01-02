@@ -42,7 +42,7 @@ from native_managed_worktrees import managed_worktree
 from direct_jobs import cancel_job, cleanup_job, job_status, job_wait, start_job, list_jobs
 from direct_github_actions import delete_remote_branch, pr_create, pr_merge, pr_update, git_fetch, workflow_dispatch, workflow_run_wait, run_cancel
 from incident_registry import active_incident_id, close_incident, incident_project_scope, note_incident, open_incident
-from source_handoff import cleanup_source_handoff, gc_source_handoffs, stage_source_handoff
+from source_handoff import cleanup_source_handoff, gc_source_handoffs, migrate_source_handoff, stage_source_handoff
 from requirements_guard import (
     consume_requirements_authorization,
     guard_requirement_mutation,
@@ -150,6 +150,19 @@ _PROJECT_ACTION_SCHEMA: dict[str, Any] = {
             "workspace_key":{"type":"string","minLength":1,"maxLength":128,"pattern":r"(?s).*\S.*"},
             "request_key":{"type":"string","minLength":1,"maxLength":128,"pattern":r"^[A-Za-z0-9][A-Za-z0-9._:-]*$"}},
          "required":["kind","base_sha","patch","patch_sha256"],"additionalProperties":False},
+        {"type":"object","properties":{"kind":{"const":"migrate_source_handoff"},
+            "source_handoff_id":{"type":"string","pattern":r"^src_[0-9a-f]{24}$"},
+            "task":{"type":"string","minLength":1,"maxLength":128},
+            "base_sha":{"type":"string","pattern":r"^[0-9a-f]{40}$"},
+            "expected_source_head":{"type":"string","pattern":r"^[0-9a-f]{40}$"},
+            "paths":{"type":"array","minItems":1,"maxItems":16,"uniqueItems":True,
+                "items":{"type":"string","minLength":1,"maxLength":500}},
+            "expected_file_sha256":{"type":"object","minProperties":1,"maxProperties":16,
+                "additionalProperties":{"type":"string","pattern":r"^[0-9a-f]{64}$"}},
+            "expected_patch_sha256":{"type":"string","pattern":r"^[0-9a-f]{64}$"},
+            "request_key":{"type":"string","minLength":1,"maxLength":128,"pattern":r"^[A-Za-z0-9][A-Za-z0-9._:-]*$"}},
+         "required":["kind","source_handoff_id","task","base_sha","expected_source_head","paths","expected_file_sha256"],
+         "additionalProperties":False},
         {"type":"object","properties":{"kind":{"const":"cleanup_source_handoff"},
             "handoff_id":{"type":"string","pattern":r"^src_[0-9a-f]{24}$"},
             "request_key":{"type":"string","minLength":1,"maxLength":128,"pattern":r"^[A-Za-z0-9][A-Za-z0-9._:-]*$"}},
@@ -1229,6 +1242,20 @@ async def _run_project_action_inner(project_root: str, project_id: str, action: 
         if handoff:
             raise ProbeError("handoff_denied", "managed worktrees require a canonical project checkout", status="denied")
         return await asyncio.to_thread(managed_worktree, root, binding_id, action)
+    if kind == "migrate_source_handoff":
+        if handoff:
+            raise ProbeError("handoff_denied", "source handoff migration requires a canonical project checkout", status="denied")
+        return await asyncio.to_thread(
+            migrate_source_handoff,
+            root, binding_id,
+            action["source_handoff_id"],
+            action["task"],
+            action["base_sha"],
+            action["expected_source_head"],
+            action["paths"],
+            action["expected_file_sha256"],
+            expected_patch_sha256=action.get("expected_patch_sha256"),
+        )
     if kind == "stage_source_handoff":
         if handoff:
             raise ProbeError("handoff_denied", "cannot nest a source handoff", status="denied")

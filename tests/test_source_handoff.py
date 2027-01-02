@@ -12,6 +12,7 @@ from runtime.source_handoff import (
     cleanup_source_handoff,
     gc_source_handoffs,
     list_source_handoffs,
+    migrate_source_handoff,
     resolve_source_handoff,
     stage_source_handoff,
 )
@@ -594,3 +595,179 @@ def test_metadata_directory_removal_failure_is_reported_as_unknown(tmp_path: Pat
     assert handoff_dir.is_dir()
     listing = git(repo, "worktree", "list", "--porcelain").decode()
     assert str(workspace.resolve()) not in listing
+
+
+
+def test_task_keyed_handoff_migrates_exact_changes_to_new_base_and_keeps_lineage(tmp_path: Path) -> None:
+    repo, _ = make_repo(tmp_path)
+    (repo / "notebook.ipynb").write_text('{"cells":[{"source":"base"}]}\n', encoding="utf-8")
+    git(repo, "add", "notebook.ipynb")
+    git(repo, "commit", "-m", "add notebook baseline")
+    source_base = git(repo, "rev-parse", "HEAD").decode().strip()
+
+    root = tmp_path / "handoffs"
+    task_key = "RKB-FIOO-020"
+    empty_sha = hashlib.sha256(b"").hexdigest()
+    original = stage_source_handoff(
+        repo, "example-project", source_base, "", empty_sha,
+        root=root, workspace_key=task_key,
+    )
+    source = resolve_source_handoff(original["handoffId"], root=root)
+
+    notebook_content = '{"cells":[{"source":"candidate"}]}\n'
+    test_content = "def test_history_contract():\n    assert True\n"
+    (source / "notebook.ipynb").write_text(notebook_content, encoding="utf-8")
+    (source / "tests").mkdir()
+    (source / "tests" / "test_history.py").write_text(test_content, encoding="utf-8")
+
+    # Advance canonical main independently. The candidate must be applied on top
+    # of this fresh commit, not by moving or resetting its original worktree.
+    (repo / "keep.txt").write_text("fresh main base\n", encoding="utf-8")
+    git(repo, "add", "keep.txt")
+    git(repo, "commit", "-m", "advance canonical main")
+    target_base = git(repo, "rev-parse", "HEAD").decode().strip()
+
+    paths = ["notebook.ipynb", "tests/test_history.py"]
+    file_hashes = {
+        "notebook.ipynb": hashlib.sha256(notebook_content.encode()).hexdigest(),
+        "tests/test_history.py": hashlib.sha256(test_content.encode()).hexdigest(),
+    }
+    with pytest.raises(SourceHandoffError, match="must equal the exact fetched default-ref HEAD"):
+        migrate_source_handoff(
+            repo,
+            "example-project",
+            original["handoffId"],
+            task_key,
+            source_base,
+            source_base,
+            paths,
+            file_hashes,
+            root=root,
+        )
+
+    migrated = migrate_source_handoff(
+        repo,
+        "example-project",
+        original["handoffId"],
+        task_key,
+        target_base,
+        source_base,
+        paths,
+        file_hashes,
+        root=root,
+    )
+
+    assert migrated["status"] == "ok"
+    assert migrated["sourceHandoffId"] == original["handoffId"]
+    assert migrated["successorHandoffId"] != original["handoffId"]
+    assert migrated["baseSha"] == target_base
+    assert migrated["sourcePreserved"] is True
+
+    successor = resolve_source_handoff(migrated["successorHandoffId"], root=root)
+    assert git(successor, "rev-parse", "HEAD").decode().strip() == target_base
+    assert (successor / "notebook.ipynb").read_text(encoding="utf-8") == notebook_content
+    assert (successor / "tests" / "test_history.py").read_text(encoding="utf-8") == test_content
+    assert (successor / "keep.txt").read_text(encoding="utf-8") == "fresh main base\n"
+
+    # The stale predecessor is evidence/rollback material and remains unchanged.
+    assert git(source, "rev-parse", "HEAD").decode().strip() == source_base
+    assert (source / "notebook.ipynb").read_text(encoding="utf-8") == notebook_content
+    assert (source / "tests" / "test_history.py").read_text(encoding="utf-8") == test_content
+    predecessor_meta = json.loads((root / original["handoffId"] / "meta.json").read_text())
+    successor_meta = json.loads((root / migrated["successorHandoffId"] / "meta.json").read_text())
+    assert predecessor_meta["successorHandoffId"] == migrated["successorHandoffId"]
+    assert successor_meta["revisionParentId"] == original["handoffId"]
+    assert successor_meta["workspaceKeySha256"] == hashlib.sha256(task_key.encode()).hexdigest()
+    assert task_key not in json.dumps(successor_meta)
+
+    # Repeating the migration is idempotent and does not create a fork.
+    retried = migrate_source_handoff(
+        repo,
+        "example-project",
+        original["handoffId"],
+        task_key,
+        target_base,
+        source_base,
+        paths,
+        file_hashes,
+        root=root,
+    )
+    assert retried["successorHandoffId"] == migrated["successorHandoffId"]
+    assert retried["reused"] is True
+
+    # Ordinary task-key staging now resolves to the current successor revision.
+    tracked_patch = git(source, "diff", "--binary", source_base, "--", "notebook.ipynb")
+    untracked = subprocess.run(
+        [
+            "git", "-C", str(source), "diff", "--no-index", "--binary",
+            "--", "/dev/null", "tests/test_history.py",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    assert untracked.returncode == 1
+    complete_patch = tracked_patch + untracked.stdout
+    replayed = stage_source_handoff(
+        repo,
+        "example-project",
+        target_base,
+        complete_patch,
+        hashlib.sha256(complete_patch).hexdigest(),
+        root=root,
+        workspace_key=task_key,
+    )
+    assert replayed["handoffId"] == migrated["successorHandoffId"]
+    assert replayed["reused"] is True
+
+
+def test_task_keyed_handoff_migration_rejects_wrong_file_hash_and_unexpected_paths(tmp_path: Path) -> None:
+    repo, _ = make_repo(tmp_path)
+    (repo / "notebook.ipynb").write_text("base notebook\n", encoding="utf-8")
+    git(repo, "add", "notebook.ipynb")
+    git(repo, "commit", "-m", "notebook baseline")
+    source_base = git(repo, "rev-parse", "HEAD").decode().strip()
+    root = tmp_path / "handoffs"
+    task_key = "RKB-FIOO-020"
+    empty_sha = hashlib.sha256(b"").hexdigest()
+    original = stage_source_handoff(
+        repo, "example-project", source_base, "", empty_sha,
+        root=root, workspace_key=task_key,
+    )
+    source = resolve_source_handoff(original["handoffId"], root=root)
+    (source / "notebook.ipynb").write_text("candidate notebook\n", encoding="utf-8")
+    (source / "extra.txt").write_text("unexpected\n", encoding="utf-8")
+    git(repo, "commit", "--allow-empty", "-m", "fresh target base")
+    target_base = git(repo, "rev-parse", "HEAD").decode().strip()
+
+    with pytest.raises(SourceHandoffError, match="changed-path set does not exactly match"):
+        migrate_source_handoff(
+            repo,
+            "example-project",
+            original["handoffId"],
+            task_key,
+            target_base,
+            source_base,
+            ["notebook.ipynb"],
+            {"notebook.ipynb": hashlib.sha256(b"candidate notebook\n").hexdigest()},
+            root=root,
+        )
+
+    (source / "extra.txt").unlink()
+    with pytest.raises(SourceHandoffError, match="source file SHA-256 changed"):
+        migrate_source_handoff(
+            repo,
+            "example-project",
+            original["handoffId"],
+            task_key,
+            target_base,
+            source_base,
+            ["notebook.ipynb"],
+            {"notebook.ipynb": "0" * 64},
+            root=root,
+        )
+
+    meta = json.loads((root / original["handoffId"] / "meta.json").read_text())
+    assert "successorHandoffId" not in meta
+    assert git(source, "rev-parse", "HEAD").decode().strip() == source_base
+    assert (source / "notebook.ipynb").read_text(encoding="utf-8") == "candidate notebook\n"
