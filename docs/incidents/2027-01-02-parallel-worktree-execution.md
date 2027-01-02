@@ -1,0 +1,137 @@
+# Incident: Parallel DevCoveer tasks stall before producing integrated code
+
+- Incident ID: `inc_f73d97e9392276d5267ac908`
+- Status: **OPEN**
+- Severity: SEV3
+- Opened: 2027-01-02
+- Owning repository: `onedayonemasterpiece/codex-devcoveer-mcp`
+- Canonical target: `origin/main`
+- Persistent implementation checkpoint: `work_aae16f93cbe83166fcdee012`
+
+## Owner-visible impact
+
+Independent implementation windows appear to spend substantial time and consume system resources without producing corresponding integrated code. The owner suspects that a repository-wide/single-`main`-writer assumption, together with worktree, branch, Launcher `work_id`, and Source Handoff continuity defects, serializes work that should be independent. Symptoms previously reported include tasks held in DRAFT/WAITING while another task owns the writer slot, failed or mismatched handoffs, and many low-value launches.
+
+The outcome is not “many windows active”. It is **multiple independent tasks concurrently producing tested changes**, with only the short update/merge into the shared target branch serialized.
+
+## Required operating model
+
+1. Each independent implementation task owns a distinct managed worktree and branch, bound to its exact native thread UUID or validated DevCoveer `work_id`.
+2. Source edits and focused tests may run concurrently in those isolated worktrees. There must be no repository-wide writer reservation that blocks disjoint task-owned work.
+3. Before integration, each task refreshes the exact current default branch, updates/rebases its own isolated branch, inspects the exact diff, reruns affected tests, and then pushes/opens or updates its PR.
+4. The task owner may merge its own PR when CI and branch protection allow. A permanent integrator or merge queue is optional, not a prerequisite. Only conflicting updates to the target branch are serialized by Git/GitHub.
+5. A task may never silently fall back from an invalid/stale/mismatched managed-worktree receipt to writing in the canonical root. Legacy tasks with no managed-worktree receipt retain the explicitly supported legacy path.
+6. Source Handoff is a transport mechanism, not a second scheduler or a global lock. A base change must migrate the existing handoff under the same task key, preserving the predecessor and the exact declared file set.
+
+This model is already documented in current `origin/main` in `docs/managed-native-worktrees.md` and `docs/source-handoff-lifecycle.md`. Documentation alone is not runtime acceptance.
+
+## Reconstruction: exact repository and workspaces
+
+### Canonical repository
+
+- Repository: `onedayonemasterpiece/codex-devcoveer-mcp`
+- Physical canonical checkout: `/home/dev/projects/codex-devcoveer-mcp`
+- Freshly observed remote `origin/main`: `2afb4d7dde0417386d7e553196c61553cf406ede`
+- At inspection, the canonical checkout was on `chatgpt/large-file-delete-hash-guard-20270101`, HEAD `ccd5d9ebe9c12125640b5deb9a1ef2ca999828f4`, with three modified tracked files and numerous untracked artifacts. **Do not reset, clean, switch, overwrite, or broadly stage this checkout.** It contains unrelated work.
+
+### Previously developed parallel-worktree / handoff changes
+
+The following changes are already present in fresh `origin/main`:
+
+- PR #200, “Support parallel worktrees for bound DevCoveer tasks”, merge commit `6a74c64eb88d5d87a20998bc2f9f4539174a5dde`.
+- PR #201, “Add task-key-preserving Source Handoff migration”, main commit `2afb4d7dde0417386d7e553196c61553cf406ede`.
+
+The old task-key migration workspace was identified:
+
+- Handoff: `src_51334ad8bf981c34eaf9ca44`
+- Worktree: `/home/dev/.local/share/openai-codex-mcp/handoffs/src_51334ad8bf981c34eaf9ca44/worktree`
+- Branch: `chatgpt/source-handoff-task-key-revision-20270102`
+- HEAD: `2355cd1263cf000d952acc63637d4bd8010e98ea`
+
+It was clean and all 190 inspected tracked files matched the current `origin/main` tree. It contains no unique unmerged source change that should be copied again. The two commits in its history were superseded by/represented in the merged PR #201. Do not restart that migration from scratch.
+
+Other managed handoffs exist, including dirty handoffs `src_24ab6315d5fdedb59f107bcb` and `src_eaa57beffd394998b25e6c82`. They are preserved and must not be cleaned or repurposed without inspecting ownership and exact diffs. The latter was observed with unrelated Street Story changes.
+
+## Active task checkpoint: likely immediate implementation continuation
+
+The durable work registry contains this active task:
+
+- `work_id`: `work_aae16f93cbe83166fcdee012`
+- `request_key`: `devcoveer-managed-worktree-directops-routing-20270102`
+- Revision: 1; status: active; product status: unverified.
+- Goal: route normal Direct Ops project probes, source edits, and tests to the exact active task-owned managed worktree when the validated `work_id` has an active receipt; keep lifecycle/checkpoint operations anchored to canonical root.
+
+Its saved acceptance contract:
+
+- **active-route** — project_probe and project_action calls with an explicitly bound `work_id` and active managed-worktree receipt execute against that exact registered physical worktree.
+- **fail-closed** — inactive/missing/unregistered/mismatched receipts or invalid branch identity deny before action; never fall back to canonical root in those cases.
+- **legacy** — a bound work_id with no managed-worktree receipt preserves canonical-root behavior; process-recovery work_open/checkpoint/resume and managed_worktree lifecycle remain anchored to canonical root.
+- **isolation-regression** — focused offline tests prove task-bound write_text and run_tool receive the managed path, expected_head is compared there, canonical HEAD/bytes remain untouched, and stale-receipt/legacy cases behave correctly.
+
+Saved next step: fetch exact current default main; create an isolated task-keyed Source Handoff from that SHA; inspect `runtime/direct_ops_gateway.py` and `runtime/native_managed_worktrees.py`; implement the smallest context-to-path route plus focused offline regression; run focused tests; verify diff/commit/PR. Do not touch the canonical dirty checkout or another worktree.
+
+### First execution blocker (confirmed)
+
+The task’s first staging attempt:
+
+- Operation: `op_2e90365d6cdd942ff30b7d3e`
+- Request key: `devcoveer-managed-worktree-directops-routing-stage-20270102`
+- Result: `failed`, `SourceHandoffError: insufficient free disk space for source handoff`
+- Recovery readback: `phase=preflight`, `side_effects_started=false`, `rollback_verified=true`, `collateral_effects_verified=true`, empty residual state.
+
+Therefore that failed attempt did not create a workspace or start a source mutation. The operation has not been retried.
+
+At the next capacity probe (2027-01-02 08:32 UTC), the source/runtime/projects volume had **216,743,936 bytes free** (about 206.7 MiB), with 6,983,814 free inodes. All reported roots shared this same volume. This confirms severe disk headroom pressure, but the exact Source Handoff free-space threshold still needs to be read from the exact runtime code path; do not infer it from the error string alone. No cleanup was performed.
+
+## Related incidents — distinct scopes
+
+- `inc_776b5b30573c61652d040aa8`: old VS Code Codex app-server process retaining **native thread writer locks** after reconnect. This is not the same thing as Git/main writer serialization.
+- `inc_5ba055f5f05a4dd10f9a69fd`: lost tunnel responses and unreliable continuation during multi-chat DevCoveer work. Related operational context; not proof of this incident’s root cause.
+- Older managed-worktree path-alias incidents `inc_7acd6630f0613ebf95bce7e9` and `inc_85ca9376561ea484dd577d82` are closed. Their evidence may help with path-identity regressions but does not close this incident.
+
+## Source, installed runtime, and served runtime are separate facts
+
+At inspection, installed MCP manifest reported version `3.39.0-native-thread-links`, 27 tools, bridge SHA-256 `6d2aab37abd8c74d768c4b0980032db8fee171e65e8eee2ea346addce4ac92a1`. This manifest does **not** by itself prove which source commit was installed or what all Launcher clients are currently serving. The latest install job was reported succeeded in recovery metadata, but its source/target readback and live behavior still need correlation. Do not mark the runtime gate satisfied based only on the version string, source branch, or CI result.
+
+## Current hypotheses and UNKNOWNs
+
+1. **High-priority, checkpointed defect:** task-context/work_id-to-worktree path resolution may be missing in the Direct Ops gateway. The active task’s contract explicitly targets this bridge. Until fixed and tested, a managed worktree may exist while ordinary project probes or writes still resolve to the canonical root.
+2. **Resource blocker:** current free space is low enough that Source Handoff creation already failed once. Determine the exact threshold and use safe, owner-aware capacity recovery; do not delete dirty/unique worktrees or retained artifacts as a shortcut.
+3. **Runtime adoption:** installed/served bridge may lag source main or clients may retain an older schema/session. Correlate source SHA, installed file hashes, runtime manifest, and real task routing.
+4. **Live concurrency:** it remains UNKNOWN whether two or more independent Launcher work_ids can each create their own managed worktree, write and test simultaneously, and self-integrate successfully under real load.
+5. **No measured throughput baseline yet:** collect actual active work_ids, worktree ownership, writes/test starts/completions, integration outcomes, and time blocked. Do not equate window count or active slots with productive parallelism.
+
+## Remediation plan / worklog
+
+### 2027-01-02 — reconstruction and incident opening
+
+- Opened incident `inc_f73d97e9392276d5267ac908` (SEV3, OPEN) in the DevCoveer incident registry.
+- Confirmed fresh `origin/main` at `2afb4d7dde0417386d7e553196c61553cf406ede`; PR #200 and #201 are already merged. The previous task-key branch is clean and tree-identical to current main.
+- Identified the exact active continuation checkpoint `work_aae16f93cbe83166fcdee012`, including four acceptance criteria.
+- Recovered the staging failure receipt: no side effects began; Source Handoff creation failed at preflight for insufficient free disk space.
+- Measured volume free space at 216,743,936 bytes. No cleanup/reset/rebase/branch switch was performed on the dirty canonical checkout or unique worktrees.
+- Next: correlate the exact Source Handoff capacity guard with runtime state; safely address capacity only where ownership/provenance proves data is disposable; then continue the same task checkpoint and same task key (do not create a replacement task key).
+
+### Acceptance gates for incident closure
+
+- [ ] The active `work_aae16f93cbe83166fcdee012` checkpoint is completed with all four criteria and exact commit/test evidence.
+- [ ] Two independent, separately bound work_ids create distinct owned worktrees from the same current main and can edit/run focused tests concurrently without writing to each other’s checkout or the canonical root.
+- [ ] Each task can refresh its branch from current main, inspect its exact diff, rerun affected tests, and merge its own PR when permitted. Merge conflicts serialize only the target-branch update; independent implementation remains concurrent.
+- [ ] Task-key-preserving migration of a moved base works idempotently; predecessor/source bytes and hashes remain preserved; repeated staging does not collide or create a second logical task key.
+- [ ] Resume after a lost response restores the same work_id, handoff/worktree, branch, and exact operation outcome without duplicate side effects.
+- [ ] Invalid, stale, unregistered, or owner-mismatched worktree receipts fail closed before any write/test; legacy no-receipt behavior remains compatible.
+- [ ] Source, installed bridge, served MCP manifest, and Launcher-facing runtime are correlated to exact SHAs/hashes; real live smoke tests prove expected routing and no canonical-root mutation.
+- [ ] Measured productive parallel execution improves against a recorded baseline; no false success based only on launched windows, running tasks, or green CI.
+- [ ] No destructive cleanup or source loss; canonical dirty work and unrelated handoffs remain preserved.
+
+## Durable evidence references
+
+- PR #200: https://github.com/onedayonemasterpiece/codex-devcoveer-mcp/pull/200
+- PR #201: https://github.com/onedayonemasterpiece/codex-devcoveer-mcp/pull/201
+- Main commit: https://github.com/onedayonemasterpiece/codex-devcoveer-mcp/commit/2afb4d7dde0417386d7e553196c61553cf406ede
+- Parallel worktree commit: https://github.com/onedayonemasterpiece/codex-devcoveer-mcp/commit/6a74c64eb88d5d87a20998bc2f9f4539174a5dde
+- Incident registry ID: `inc_f73d97e9392276d5267ac908`
+- Active task: `work_aae16f93cbe83166fcdee012`
+- Failed preflight operation: `op_2e90365d6cdd942ff30b7d3e`
+
+**Update discipline:** append dated observations and exact evidence references to this file after each meaningful action. Keep hypotheses separate from verified facts. Do not close this incident until all acceptance gates above have evidence.
