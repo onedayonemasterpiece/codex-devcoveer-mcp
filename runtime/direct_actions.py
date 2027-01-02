@@ -1260,15 +1260,18 @@ async def _run_project_action_inner(project_root: str, project_id: str, action: 
         if handoff:
             raise ProbeError("handoff_denied", "cannot nest a source handoff", status="denied")
         task = action.get("task")
-        legacy_key = action.get("workspace_key")
-        if task and legacy_key and task != legacy_key:
-            raise ProbeError("invalid_input", "task and workspace_key must match when both are supplied", status="denied")
+        workspace_key = action.get("workspace_key")
+        # Keep the first-attempt legacy form working: task alone used to
+        # identify the handoff. On retries, workspace_key identifies the
+        # physical attempt and may differ from the stable logical task ID.
+        if not workspace_key and task:
+            workspace_key = task
         staged = await asyncio.to_thread(
             stage_source_handoff, root, binding_id,
             action["base_sha"], action["patch"], action["patch_sha256"],
-            workspace_key=task or legacy_key,
+            workspace_key=workspace_key,
         )
-        return {"status": "ok", "action": kind, **staged}
+        return {"status": "ok", "action": kind, **({"task": task} if task else {}), **staged}
     if kind == "cleanup_source_handoff":
         if handoff:
             raise ProbeError("handoff_denied", "source handoff cleanup requires a canonical project checkout", status="denied")
