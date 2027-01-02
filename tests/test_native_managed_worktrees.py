@@ -627,3 +627,52 @@ def test_other_typed_actions_still_guard_canonical_head(repo):
         repo, {"kind": "managed_worktree", "mode": "finish",
                "expected_head": other_head}
     )) is None
+
+
+def test_resolve_active_worktree_returns_exact_owned_checkout(repo):
+    created = perform(repo, "create", WORK_REF_1)
+    resolved = manager.resolve_active_worktree(repo, repo.name, WORK_REF_1)
+    assert resolved == str(Path(created["worktree"]).resolve())
+    assert Path(resolved).is_dir()
+    assert git(resolved, "branch", "--show-current") == created["branch"]
+    assert git(repo, "rev-parse", "HEAD") == created["base_sha"]
+
+
+def test_resolve_active_worktree_uses_legacy_root_only_without_receipt(repo):
+    assert manager.resolve_active_worktree(repo, repo.name, WORK_REF_1) is None
+
+
+def test_resolve_active_worktree_fails_closed_when_receipt_is_missing_but_path_remains(repo):
+    created = perform(repo, "create", WORK_REF_1)
+    marker = next(manager.RECORD_ROOT.glob("*.json"))
+    marker.unlink()
+    with pytest.raises(actions.ProbeError, match="without its ownership receipt"):
+        manager.resolve_active_worktree(repo, repo.name, WORK_REF_1)
+    assert Path(created["worktree"]).is_dir()
+
+
+def test_resolve_active_worktree_fails_closed_on_owner_mismatch(repo):
+    perform(repo, "create", WORK_REF_1)
+    marker = next(manager.RECORD_ROOT.glob("*.json"))
+    record = manager._load(marker)
+    record["owner_work_id"] = WORK_REF_2
+    manager._save(marker, record)
+    with pytest.raises(actions.ProbeError, match="ownership mismatch"):
+        manager.resolve_active_worktree(repo, repo.name, WORK_REF_1)
+
+
+def test_resolve_active_worktree_fails_closed_when_git_registration_is_lost(repo, monkeypatch):
+    perform(repo, "create", WORK_REF_1)
+    monkeypatch.setattr(manager, "_registered", lambda _root, _worktree: False)
+    with pytest.raises(actions.ProbeError, match="no longer registered"):
+        manager.resolve_active_worktree(repo, repo.name, WORK_REF_1)
+
+
+def test_resolve_active_worktree_fails_closed_for_nonactive_receipt(repo):
+    perform(repo, "create", WORK_REF_1)
+    marker = next(manager.RECORD_ROOT.glob("*.json"))
+    record = manager._load(marker)
+    record["state"] = "finished"
+    manager._save(marker, record)
+    with pytest.raises(actions.ProbeError, match="not in the active state"):
+        manager.resolve_active_worktree(repo, repo.name, WORK_REF_1)

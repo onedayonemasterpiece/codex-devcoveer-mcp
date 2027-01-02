@@ -5,6 +5,7 @@ from typing import Any
 from jsonschema import Draft202012Validator
 
 from direct_probe_core import ProbeError
+from native_managed_worktrees import resolve_active_worktree
 from direct_probes import (
     HOST_PROBE_INPUT_SCHEMA,
     PROJECT_PROBE_INPUT_SCHEMA,
@@ -19,6 +20,17 @@ from direct_actions import (
     run_host_action,
     run_project_action,
 )
+
+# These operations intentionally address repository-level state, not the task's
+# isolated source checkout. Every other project operation may use an active
+# work_id-owned worktree while its recovery ledger remains rooted at main.
+_CANONICAL_PROJECT_ACTIONS = frozenset({
+    "requirements_update", "reuse_portfolio_record",
+    "incident_open", "incident_note", "incident_close",
+    "capture_handoff", "worktree_capture_handoff", "worktree_reconcile",
+    "managed_worktree", "migrate_source_handoff", "stage_source_handoff",
+    "cleanup_source_handoff", "source_handoff_gc", "owned_service_action",
+})
 
 DIRECT_OPS_V2_INPUT_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -173,6 +185,8 @@ async def _run_native_direct_ops_v2(
     plane: str,
     operation: str,
     payload: dict[str, Any] | None,
+    *,
+    recovery_root: str | None = None,
 ) -> dict[str, Any]:
     raw_payload = {} if payload is None else payload
     _validate(DIRECT_OPS_V2_INPUT_SCHEMA, {
@@ -209,6 +223,11 @@ async def _run_native_direct_ops_v2(
         action = {"kind": operation, **body}
         request = {"project": project_id, "action": action}
         _validate(PROJECT_ACTION_INPUT_SCHEMA, request)
+        if recovery_root is not None:
+            return await run_project_action(
+                project_root, project_id, action,
+                receipt_surface="direct_ops_v2", recovery_root=recovery_root,
+            )
         return await run_project_action(project_root, project_id, action, receipt_surface="direct_ops_v2")
 
     if plane == "host_action":
@@ -223,12 +242,22 @@ async def run_direct_ops_v2(project_root, project_id, plane, operation, payload=
     import asyncio
     from process_recovery import (SCHEMAS, WORK_ACTIONS, PROCESS_READS, CONTEXT, KEY,
         WORK_ID, INCIDENT_ID, resolve_context, work_action, process_read)
+
+    parent_context = dict(CONTEXT.get())
+    same_parent_project = parent_context.get("_canonical_project_id") == project_id
+    canonical_root = (
+        parent_context.get("_canonical_project_root")
+        if same_parent_project else project_root
+    )
+    if not isinstance(canonical_root, str):
+        canonical_root = str(canonical_root)
+
     body = {} if payload is None else payload
     _validate(DIRECT_OPS_V2_INPUT_SCHEMA, {
         "project": project_id, "plane": plane, "operation": operation, "payload": body})
     if operation == "describe":
-        result = await _run_native_direct_ops_v2(project_root, project_id, plane, operation, body)
-        requirements = requirements_summary_context(project_root)
+        result = await _run_native_direct_ops_v2(canonical_root, project_id, plane, operation, body)
+        requirements = requirements_summary_context(canonical_root)
         if requirements["configured"]:
             result["requirementsContext"] = requirements
         return result
@@ -239,26 +268,30 @@ async def run_direct_ops_v2(project_root, project_id, plane, operation, payload=
         _validate(SCHEMAS[operation], body)
         if body.get("incident_id"):
             from incident_registry import incident_project_scope, get_incident
-            scope = await asyncio.to_thread(incident_project_scope, project_id, project_root)
+            scope = await asyncio.to_thread(incident_project_scope, project_id, canonical_root)
             await asyncio.to_thread(get_incident, scope, body["incident_id"])
         if operation in WORK_ACTIONS:
-            result = await asyncio.to_thread(work_action, project_root, project_id, operation, body)
+            result = await asyncio.to_thread(work_action, canonical_root, project_id, operation, body)
         else:
-            result = await asyncio.to_thread(process_read, project_root, operation, body)
+            result = await asyncio.to_thread(process_read, canonical_root, operation, body)
         if operation in {"work_open", "work_checkpoint", "work_resume"} and isinstance(result.get("work"), dict):
             result["deliveryContext"] = render_delivery_context(result["work"])
             result["deliveryPolicyVersion"] = DELIVERY_POLICY_VERSION
         return result
     metadata = {key: body[key] for key in ("work_id", "incident_id", "request_key") if key in body}
+    if same_parent_project:
+        for key in ("work_id", "incident_id", "request_key"):
+            if key not in metadata and parent_context.get(key) is not None:
+                metadata[key] = parent_context[key]
     mode = body.get("execution_mode", "auto")
     if "execution_mode" in body and (operation != "run_tool" or mode not in {"auto", "sync", "job"}):
         raise ProbeError("invalid_input", "execution_mode is valid only for run_tool", status="denied")
     _validate({"type":"object", "properties":{"work_id":WORK_ID,"incident_id":INCIDENT_ID,"request_key":KEY},
                "additionalProperties":False}, metadata)
-    context = await asyncio.to_thread(resolve_context, project_root, metadata)
+    context = await asyncio.to_thread(resolve_context, canonical_root, metadata)
     if context.get("incident_id"):
         from incident_registry import incident_project_scope, get_incident
-        scope = await asyncio.to_thread(incident_project_scope, project_id, project_root)
+        scope = await asyncio.to_thread(incident_project_scope, project_id, canonical_root)
         await asyncio.to_thread(get_incident, scope, context["incident_id"])
     native_schema = _native_operation_schema(plane, operation)
     native_properties = set((native_schema or {}).get("properties", {}))
@@ -274,8 +307,39 @@ async def run_direct_ops_v2(project_root, project_id, plane, operation, payload=
         operation = "job_start"
         if context.get("request_key"):
             native["request_key"] = context["request_key"]
+    context["_canonical_project_root"] = canonical_root
+    context["_canonical_project_id"] = project_id
     token = CONTEXT.set(context)
     try:
-        return await _run_native_direct_ops_v2(project_root, project_id, plane, operation, native)
+        execution_root = canonical_root
+        recovery_root = None
+        if (
+            context.get("work_id")
+            and plane in {"project_probe", "project_action"}
+            and not (plane == "project_action" and operation in _CANONICAL_PROJECT_ACTIONS)
+        ):
+            active_worktree = await asyncio.to_thread(
+                resolve_active_worktree, canonical_root, project_id, context["work_id"]
+            )
+            if active_worktree is not None:
+                if plane == "project_action" and operation == "batch":
+                    root_only_steps = sorted({
+                        str(step.get("kind"))
+                        for step in native.get("steps", [])
+                        if isinstance(step, dict) and step.get("kind") in _CANONICAL_PROJECT_ACTIONS
+                    })
+                    if root_only_steps:
+                        raise ProbeError(
+                            "workspace_scope_conflict",
+                            "task-worktree batch cannot include canonical-checkout actions: "
+                            + ", ".join(root_only_steps),
+                            status="denied",
+                        )
+                execution_root = active_worktree
+                recovery_root = canonical_root
+        return await _run_native_direct_ops_v2(
+            execution_root, project_id, plane, operation, native,
+            recovery_root=recovery_root,
+        )
     finally:
         CONTEXT.reset(token)
