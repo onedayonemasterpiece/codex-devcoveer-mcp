@@ -208,7 +208,13 @@ def _registered(root: Path, worktree: Path) -> bool:
 
 
 def _transport_process(proc: Path, uid: int) -> bool:
-    """Skip only ptrace-hidden systemd session transport, never application workers."""
+    """Skip only known ptrace-hidden systemd session transports, never app workers.
+
+    The per-user ssh-agent runs as a dedicated systemd user unit and intentionally
+    hides cwd/exe/fds from same-UID peers on this host. It is a credential broker,
+    not a project worker; matching both its comm and exact unit cgroup avoids
+    treating its unreadable /proc/<pid>/fd directory as a busy Git worktree.
+    """
     try:
         name = (proc / "comm").read_text(encoding="utf-8").strip()
         group = (proc / "cgroup").read_text(encoding="utf-8").strip()
@@ -219,6 +225,11 @@ def _transport_process(proc: Path, uid: int) -> bool:
         return re.fullmatch(prefix + rf"user@{uid}\.service/init\.scope", group) is not None
     if name == "sshd-session":
         return re.fullmatch(prefix + r"session-[0-9]+\.scope", group) is not None
+    if name == "ssh-agent":
+        return re.fullmatch(
+            prefix + rf"user@{uid}\.service/app\.slice/ssh-agent\.service",
+            group,
+        ) is not None
     return False
 
 

@@ -676,3 +676,44 @@ def test_resolve_active_worktree_fails_closed_for_nonactive_receipt(repo):
     manager._save(marker, record)
     with pytest.raises(actions.ProbeError, match="not in the active state"):
         manager.resolve_active_worktree(repo, repo.name, WORK_REF_1)
+
+
+def test_transport_process_skips_only_exact_per_user_ssh_agent_unit(tmp_path: Path):
+    proc = tmp_path / "2587"
+    proc.mkdir()
+    (proc / "comm").write_text("ssh-agent\n", encoding="utf-8")
+    (proc / "cgroup").write_text(
+        f"0::/user.slice/user-{os.getuid()}.slice/"
+        f"user@{os.getuid()}.service/app.slice/ssh-agent.service\n",
+        encoding="utf-8",
+    )
+    assert manager._transport_process(proc, os.getuid()) is True
+
+
+@pytest.mark.parametrize(
+    "name,group",
+    [
+        (
+            "ssh-agent",
+            "0::/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/other.service",
+        ),
+        (
+            "ssh-agent",
+            "0::/user.slice/user-{uid}.slice/session-1.scope",
+        ),
+        (
+            "python",
+            "0::/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/ssh-agent.service",
+        ),
+    ],
+)
+def test_transport_process_does_not_skip_other_processes_or_units(
+    tmp_path: Path, name: str, group: str,
+):
+    proc = tmp_path / "2588"
+    proc.mkdir()
+    (proc / "comm").write_text(name + "\n", encoding="utf-8")
+    (proc / "cgroup").write_text(
+        group.format(uid=os.getuid()) + "\n", encoding="utf-8",
+    )
+    assert manager._transport_process(proc, os.getuid()) is False
