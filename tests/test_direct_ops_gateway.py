@@ -339,3 +339,189 @@ def test_cache_stable_gateway_maps_stage_exact_base_to_typed_operation(monkeypat
     assert seen["action"]["kind"] == "stage_source_handoff"
     assert seen["action"]["patch"] == ""
     assert seen["action"]["workspace_key"] == "launcher-request-1"
+
+
+TASK_WORK_ID = "work_" + "d" * 24
+
+
+def _bind_task_context(monkeypatch, work_id=TASK_WORK_ID):
+    import process_recovery
+
+    monkeypatch.setattr(
+        process_recovery, "resolve_context",
+        lambda _root, _metadata: {"work_id": work_id},
+    )
+    return process_recovery
+
+
+def test_gateway_routes_task_project_probe_to_owned_worktree(monkeypatch, tmp_path: Path):
+    canonical = tmp_path / "canonical"
+    worktree = tmp_path / "task-worktree"
+    canonical.mkdir()
+    worktree.mkdir()
+    _bind_task_context(monkeypatch)
+    seen = {}
+
+    def resolve(root, project, work_id):
+        seen["resolver"] = (root, project, work_id)
+        return str(worktree)
+
+    async def fake(root, project, checks, receipt_surface="typed"):
+        seen.update(root=root, project=project, checks=checks, receipt_surface=receipt_surface)
+        return {"execution": "direct", "results": [{"id": "direct_ops_v2", "status": "ok"}]}
+
+    monkeypatch.setattr(gateway, "resolve_active_worktree", resolve)
+    monkeypatch.setattr(gateway, "run_project_probe", fake)
+    out = run(gateway.run_direct_ops_v2(
+        str(canonical), "p", "project_probe", "capabilities",
+        {"work_id": TASK_WORK_ID},
+    ))
+    assert out["execution"] == "direct"
+    assert seen["resolver"] == (str(canonical), "p", TASK_WORK_ID)
+    assert seen["root"] == str(worktree)
+    assert seen["checks"] == [{"id": "direct_ops_v2", "kind": "capabilities"}]
+
+
+def test_gateway_routes_task_project_action_but_keeps_recovery_on_canonical_root(
+    monkeypatch, tmp_path: Path,
+):
+    canonical = tmp_path / "canonical"
+    worktree = tmp_path / "task-worktree"
+    canonical.mkdir()
+    worktree.mkdir()
+    _bind_task_context(monkeypatch)
+    seen = {}
+
+    monkeypatch.setattr(
+        gateway, "resolve_active_worktree",
+        lambda root, project, work_id: str(worktree),
+    )
+
+    async def fake(root, project, action, receipt_surface="typed", recovery_root=None):
+        seen.update(
+            root=root, project=project, action=action,
+            receipt_surface=receipt_surface, recovery_root=recovery_root,
+        )
+        return {"status": "ok"}
+
+    monkeypatch.setattr(gateway, "run_project_action", fake)
+    out = run(gateway.run_direct_ops_v2(
+        str(canonical), "p", "project_action", "write_text",
+        {"work_id": TASK_WORK_ID, "path": "feature.py", "content": "pass\n"},
+    ))
+    assert out["status"] == "ok"
+    assert seen["root"] == str(worktree)
+    assert seen["recovery_root"] == str(canonical)
+    assert seen["action"] == {
+        "kind": "write_text", "path": "feature.py", "content": "pass\n"
+    }
+
+
+def test_gateway_preserves_legacy_canonical_root_when_no_worktree_receipt(
+    monkeypatch, tmp_path: Path,
+):
+    canonical = tmp_path / "canonical"
+    canonical.mkdir()
+    _bind_task_context(monkeypatch)
+    seen = {}
+
+    monkeypatch.setattr(gateway, "resolve_active_worktree", lambda *_args: None)
+
+    async def fake(root, project, checks, receipt_surface="typed"):
+        seen["root"] = root
+        return {"execution": "direct", "results": []}
+
+    monkeypatch.setattr(gateway, "run_project_probe", fake)
+    run(gateway.run_direct_ops_v2(
+        str(canonical), "p", "project_probe", "capabilities",
+        {"work_id": TASK_WORK_ID},
+    ))
+    assert seen["root"] == str(canonical)
+
+
+def test_gateway_rejects_stale_worktree_receipt_before_any_project_action(
+    monkeypatch, tmp_path: Path,
+):
+    from direct_probe_core import ProbeError
+
+    canonical = tmp_path / "canonical"
+    canonical.mkdir()
+    _bind_task_context(monkeypatch)
+    called = False
+
+    def stale(*_args):
+        raise ProbeError("worktree_unregistered", "stale managed worktree receipt", status="denied")
+
+    async def fake(*_args, **_kwargs):
+        nonlocal called
+        called = True
+        return {"status": "ok"}
+
+    monkeypatch.setattr(gateway, "resolve_active_worktree", stale)
+    monkeypatch.setattr(gateway, "run_project_action", fake)
+    with pytest.raises(ProbeError, match="stale managed worktree receipt"):
+        run(gateway.run_direct_ops_v2(
+            str(canonical), "p", "project_action", "write_text",
+            {"work_id": TASK_WORK_ID, "path": "feature.py", "content": "pass\n"},
+        ))
+    assert called is False
+
+
+def test_gateway_keeps_managed_worktree_lifecycle_on_canonical_root(
+    monkeypatch, tmp_path: Path,
+):
+    canonical = tmp_path / "canonical"
+    canonical.mkdir()
+    _bind_task_context(monkeypatch)
+    seen = {}
+
+    def unexpected_resolver(*_args):
+        pytest.fail("lifecycle actions must stay anchored at canonical root")
+
+    async def fake(root, project, action, receipt_surface="typed"):
+        seen.update(root=root, project=project, action=action)
+        return {"status": "ok"}
+
+    monkeypatch.setattr(gateway, "resolve_active_worktree", unexpected_resolver)
+    monkeypatch.setattr(gateway, "run_project_action", fake)
+    out = run(gateway.run_direct_ops_v2(
+        str(canonical), "p", "project_action", "managed_worktree",
+        {"work_id": TASK_WORK_ID, "mode": "status", "task_ref": TASK_WORK_ID},
+    ))
+    assert out["status"] == "ok"
+    assert seen["root"] == str(canonical)
+    assert seen["action"]["kind"] == "managed_worktree"
+
+
+def test_project_action_recovery_root_separates_ledger_from_execution_root(
+    monkeypatch, tmp_path: Path,
+):
+    import process_recovery
+
+    canonical = tmp_path / "canonical"
+    worktree = tmp_path / "task-worktree"
+    canonical.mkdir()
+    worktree.mkdir()
+    seen = {}
+
+    async def fake_recorded_call(root, project, plane, action, call):
+        seen["ledger_root"] = root
+        seen["plane"] = plane
+        return await call()
+
+    async def fake_legacy(root, project, action, **_kwargs):
+        seen["execution_root"] = root
+        return {"status": "ok"}
+
+    monkeypatch.setattr(process_recovery, "recorded_call", fake_recorded_call)
+    monkeypatch.setattr(actions, "_legacy_run_project_action", fake_legacy)
+    out = run(actions.run_project_action(
+        str(worktree), "p", {"kind": "write_text"},
+        recovery_root=str(canonical),
+    ))
+    assert out["status"] == "ok"
+    assert seen == {
+        "ledger_root": str(canonical),
+        "plane": "project_action",
+        "execution_root": str(worktree),
+    }
