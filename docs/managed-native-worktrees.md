@@ -33,7 +33,7 @@ connector schema: project `street-story` (or the canonical repository project),
    and ChatGPT chat IDs are never task identities. Both modes fail before a
    receipt or worktree is created when identity/project binding is invalid.
    Each receipt also binds to the durable DevCoveer `work_id`; `create`,
-   `adopt`, `status` and `finish` require the same work ID. A different
+   `adopt`, `status`, `finish` and `remote_finish` require the same work ID. A different
    work ID cannot reuse or finish that receipt. The native session store and
    work ID validate task/project binding, but do not cryptographically
    authenticate the MCP caller: use the current bridge-injected native UUID
@@ -52,30 +52,39 @@ connector schema: project `street-story` (or the canonical repository project),
    `/home/dev/.codex/worktrees/devcoveer-managed/`; the original checkout and
    its uncommitted work remain untouched. A retry with the same task UUID and
    work ID reuses only that exact receipt. Legacy receipts without `owner_work_id`
-   fail closed instead of being adopted as a create result. `finish` integrates only when the canonical
-   target branch is checked out and clean; a root left on a feature branch is
-   preserved and the finish operation blocks rather than merging into it.
+   fail closed instead of being adopted as a create result. `remote_finish` is the production completion path after the PR is merged: it
+   fetches `origin/<target_branch>`, verifies the exact tested feature SHA is an
+   ancestor, then retires only that owned clean/inactive task worktree and branch.
+   It does not switch, reset, merge into or require a clean canonical checkout.
+   Legacy `finish` remains a local-only merge helper and is not proof of remote
+   `main` integration.
 2. Work and test **inside that worktree**; do not edit another agent's checkout.
    Commit the intended, verified changes on the temporary branch.
-3. **Integrate and retire** with `mode=finish`, the same task_ref and
-   `expected_head=<exact feature SHA>`. The tool verifies the repository,
-   branch and commit, a clean isolated checkout and target, and ancestry.
-   It performs a fast-forward when possible or a standard conflict-free merge
-   after concurrent target updates. It then removes only its own clean
-   worktree and safely deletes the merged temporary branch.
-4. If integration conflicts, the target is dirty, there are uncommitted files
-   or a process is still using the worktree, the tool **does not force-delete**.
-   It aborts any conflicted merge, leaves the worktree and commits intact,
-   and reports the exact blocker. Reuse the same task and resolve the blocker;
-   call `mode=status` for a readback. Do not start another worktree just to
-   evade it. A successful answer must not call this work "merged/cleaned"
-   while it remains blocked.
+3. **Publish and integrate** the task branch after tests. Push only the exact task
+   branch with `git_push_existing` and its feature SHA; create or reuse a PR to
+   `target_branch` with `github_pr_create`. Inspect `github_status(pr=<number>)` and
+   wait until all check-runs for that exact head SHA are completed successfully.
+   Then merge with `github_pr_merge(method=merge, expected_head_sha=<same SHA>,
+   expected_base=<target_branch>)`. The merge-commit method preserves the tested
+   feature commit as an ancestor. After GitHub confirms the PR is merged, call
+   `managed_worktree mode=remote_finish` with the same task_ref and exact feature
+   SHA. It verifies ancestry on `origin/<target_branch>` before local cleanup,
+   even when the canonical checkout is dirty or on another branch.
+4. If PR checks fail, the PR conflicts with a newer `main`, the remote merge is
+   not yet visible, the task worktree is dirty, or a process is using it, the tool
+   **does not force-delete**. It preserves the branch, commits and receipt and
+   reports the exact blocker. Refresh/rebase only this task branch, rerun affected
+   tests, push its new exact SHA and update/reuse the PR. Use `mode=status` for
+   readback. Do not start another worktree to evade the blocker; never call work
+   "merged/cleaned" until `remote_finish` succeeds.
 
 Do not use unmanaged clones, arbitrary worktree paths, blanket
 `git worktree prune`, `git clean -fdx`, or `git worktree remove --force`.
 Old unrelated worktrees and active agents are outside this lifecycle.
-When the original checkout is actively modified by another agent, worktree
-integration waits until that checkout is clean rather than overwriting it.
+Remote PR integration does not write into or switch the original checkout, so
+another agent's uncommitted local work does not block the remote merge. Only the
+short update of `origin/<target_branch>` is serialized by GitHub; each task's edits,
+tests and branch preparation remain parallel.
 
 The lifecycle is scoped to either an exact native task UUID or an exact
 gateway-bound DevCoveer `work_id`, with an on-disk receipt so interrupted tasks
@@ -108,26 +117,31 @@ After checking `operation_get`, use the task's exact native UUID (Codex
 Native) or exact gateway-bound `work_id` (Launcher/Direct Ops), plus registered
 existing worktree metadata with `mode=adopt` and a **new** descriptive request
 key. Read it back with `mode=status`; do not create a fresh checkout if the
-existing one is sound. Integration via `finish`
-requires a clean original target checkout; when another agent has uncommitted
-changes, the adopted copy and all its commits are preserved. The owner must
-not be told that a merge or cleanup succeeded when it was blocked.
+existing one is sound. Production integration via `remote_finish` requires the exact feature commit to
+be present in `origin/<target_branch>`, but it does not require the original
+checkout to be clean or switched to the target branch. The local-only `finish`
+helper still requires a clean checked-out target and must not be used as evidence
+that remote `main` advanced. The owner must not be told that a merge or cleanup
+succeeded when it was blocked.
 
 ## Parallel ownership and self-integration
 
 A repository-wide single-writer reservation is not required. Each independent
 implementation task owns its own managed worktree and branch; tasks may write,
-run focused tests and prepare commits concurrently. The executor identity is
+run focused tests and prepare commits concurrently. The current safety ceiling is
+32 active managed worktrees per repository; it is a resource bound, not a writer
+lock or a serialized task queue. The executor identity is
 either the verified native thread UUID or the exact gateway-bound DevCoveer
 `work_id` for Launcher/Direct Ops work. The latter is accepted only when it
 matches the checkpoint bound to this physical repository.
 
-The task owner is also allowed to integrate its own branch. Before integration,
-fetch the current default branch, rebase or otherwise update the isolated branch,
-inspect the exact diff, rerun affected tests, then push and create/update a PR.
-When CI and branch protection allow, that same task can merge its own PR. The
-target-branch update is serialized by GitHub/Git; source edits and tests are not.
-A dedicated integrator or merge queue can be added when throughput or policy
-requires it, but it is not a mandatory role and must not become a global
-source-writer lock. Never let a task bypass review/CI or force-push over a
-concurrent update.
+The task owner integrates its own branch; no dedicated integrator is required.
+If the base advances, update/rebase only that task branch, inspect its exact diff,
+rerun affected tests, push its exact SHA and create/update its PR. `github_pr_merge`
+refuses to merge until GitHub check-runs for that exact SHA are all completed
+successfully. Merge with method `merge`, then call `remote_finish` to prove the
+exact feature commit is an ancestor of `origin/<target_branch>` and retire only
+that task's checkout. The target update is serialized only for the short GitHub
+merge; all source edits, tests and preparation continue independently. A dedicated
+integrator is optional, never a project-wide source-writer lock. Never bypass
+checks or force-push over a concurrent update.

@@ -105,6 +105,44 @@ def test_create_merge_and_cleanup_same_owned_checkout(repo):
 
 
 
+def test_remote_finish_requires_origin_main_ancestry_and_preserves_canonical_checkout(repo):
+    created = perform(repo, "create", WORK_REF_1)
+    worktree = Path(created["worktree"])
+    feature_head = commit_change(worktree, "remote-landed.txt", "landed on remote main\\n")
+
+    not_published = perform(repo, "remote_finish", WORK_REF_1, expected_head=feature_head)
+    assert not_published["status"] == "blocked"
+    assert not_published["blocker"] == "remote_not_integrated"
+    assert worktree.is_dir()
+    assert git(worktree, "rev-parse", "HEAD") == feature_head
+
+    git(worktree, "push", "origin", f"HEAD:refs/heads/{created['branch']}")
+    publisher = repo.parent / "publisher"
+    subprocess.run(["/usr/bin/git", "clone", str(repo.parent / "origin.git"), str(publisher)],
+                   check=True, capture_output=True, text=True)
+    git(publisher, "config", "user.name", "Publisher")
+    git(publisher, "config", "user.email", "publisher@example.invalid")
+    git(publisher, "fetch", "origin")
+    git(publisher, "merge", "--no-ff", f"origin/{created['branch']}",
+        "-m", "Merge tested task branch")
+    git(publisher, "push", "origin", "main")
+
+    git(repo, "checkout", "-b", "unrelated-local-worker")
+    (repo / "unrelated-local-edit.txt").write_text("preserve canonical work\\n")
+    local_head = git(repo, "rev-parse", "HEAD")
+
+    finished = perform(repo, "remote_finish", WORK_REF_1, expected_head=feature_head)
+    assert finished["status"] == "ok" and finished["cleaned"] and finished["merged"], finished
+    assert finished["integrated_head"] == git(publisher, "rev-parse", "origin/main")
+    assert git(publisher, "merge-base", "--is-ancestor", feature_head, "origin/main") == ""
+    assert git(repo, "rev-parse", "HEAD") == local_head
+    assert git(repo, "branch", "--show-current") == "unrelated-local-worker"
+    assert (repo / "unrelated-local-edit.txt").read_text() == "preserve canonical work\\n"
+    assert not (repo / "remote-landed.txt").exists()
+    assert not worktree.exists()
+    assert git(repo, "branch", "--list", created["branch"]) == ""
+
+
 def test_managed_worktree_schema_accepts_native_and_bound_work_ids():
     variant = next(
         item for item in actions._PROJECT_ACTION_SCHEMA["oneOf"]
@@ -113,6 +151,8 @@ def test_managed_worktree_schema_accepts_native_and_bound_work_ids():
     validator = Draft202012Validator(variant)
     for ref in (REF_1, WORK_REF_1):
         validator.validate({"kind": "managed_worktree", "mode": "create", "task_ref": ref})
+        validator.validate({"kind": "managed_worktree", "mode": "remote_finish",
+                            "task_ref": ref, "expected_head": "a" * 40})
 
 
 def test_bound_work_ids_support_parallel_task_branches(repo, monkeypatch):
@@ -305,7 +345,8 @@ def test_task_id_validation_and_readonly_policy(repo):
     assert manager.policy_prompt("read", REF_1) == ""
     instructions = manager.policy_prompt("write", REF_1)
     assert REF_1 in instructions
-    assert "mode=finish" in instructions
+    assert "mode=remote_finish" in instructions
+    assert "github_pr_create" in instructions and "github_pr_merge" in instructions
     assert "No force deletion" in instructions
 
 
@@ -580,9 +621,12 @@ def test_schema_advertises_adopt_without_broad_shell_surface():
         **valid["action"], "command": "rm -rf /"}}))
 
 
-def test_typed_gateway_adopts_and_finishes_feature_sha_distinct_from_original(repo, preexisting_copy):
+def test_typed_gateway_adopts_and_finishes_feature_sha_distinct_from_original(repo, preexisting_copy, monkeypatch):
     """Regression: canonical HEAD and the feature checkout's expected_head differ."""
     import json
+    # This test covers typed gateway routing and cleanup; real process liveness is
+    # covered by the dedicated busy-worktree tests and live lifecycle smoke.
+    monkeypatch.setattr(manager, "_in_use", lambda _path: False)
     worktree, branch, baseline = preexisting_copy
     feature_sha = commit_change(worktree, "isolation.txt", "kept separate\\n")
     assert feature_sha != git(repo, "rev-parse", "HEAD")
@@ -612,7 +656,7 @@ def test_typed_gateway_adopts_and_finishes_feature_sha_distinct_from_original(re
          "task_ref": REF_1, "expected_head": feature_sha},
         config_path=cfg,
     ))
-    assert finished["status"] == "ok" and finished["cleaned"]
+    assert finished["status"] == "ok" and finished["cleaned"], finished
     assert (repo / "isolation.txt").is_file()
     assert not worktree.exists()
 

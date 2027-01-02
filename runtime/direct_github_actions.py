@@ -164,8 +164,7 @@ async def pr_merge(root:Path,binding:dict[str,Any],action:dict[str,Any]) -> dict
     pr=int(action["pr"]); expected=action["expected_head_sha"].lower()
     expected_base=_validate_branch(action.get("expected_base","main"))
     data=await _view_pr(binding,repo,pr)
-    if data.get("state")!="OPEN":
-        raise ProbeError("pr_state","PR is not open",status="denied")
+    state=data.get("state")
     head=data.get("headRefName")
     if not isinstance(head,str) or CHATGPT_BRANCH_RE.fullmatch(head) is None:
         raise ProbeError("pr_denied","only chatgpt/* PRs may be merged directly",status="denied")
@@ -173,6 +172,38 @@ async def pr_merge(root:Path,binding:dict[str,Any],action:dict[str,Any]) -> dict
         raise ProbeError("remote_moved","PR head differs from expected SHA",status="denied")
     if data.get("baseRefName")!=expected_base:
         raise ProbeError("pr_base_mismatch","PR base differs from expected branch",status="denied")
+    if state=="MERGED":
+        merge_commit=data.get("mergeCommit")
+        merge_sha=merge_commit.get("oid") if isinstance(merge_commit,dict) else None
+        if not isinstance(merge_sha,str) or HEX40_RE.fullmatch(merge_sha) is None:
+            raise ProbeError("merge_receipt","merged PR has no verifiable merge commit")
+        return {"status":"ok","action":"github_pr_merge","repository":repo,"number":pr,
+                "url":data.get("url"),"merge_sha":merge_sha,"head_sha":expected,
+                "method":action.get("method","merge"),"already_merged":True}
+    if state!="OPEN":
+        raise ProbeError("pr_state","PR is not open",status="denied")
+    checks_raw=await _gh(binding,[
+        "api","--method","GET",f"repos/{repo}/commits/{expected}/check-runs?per_page=100"
+    ],limit=96*1024)
+    try:
+        checks_payload=json.loads(checks_raw)
+    except ValueError as exc:
+        raise ProbeError("checks_invalid","GitHub check-runs response was not valid JSON") from exc
+    checks=checks_payload.get("check_runs") if isinstance(checks_payload,dict) else None
+    total=checks_payload.get("total_count") if isinstance(checks_payload,dict) else None
+    if not isinstance(checks,list) or not checks or not isinstance(total,int) or total<1:
+        raise ProbeError("checks_missing","no GitHub check-runs are available for this exact PR head; wait for CI before merging",status="denied")
+    if len(checks)<total:
+        raise ProbeError("checks_incomplete","GitHub returned only part of the check-runs for this PR head; do not merge",status="denied")
+    pending=[row for row in checks if not isinstance(row,dict) or row.get("status")!="completed"]
+    failed=[row for row in checks if isinstance(row,dict) and row.get("status")=="completed"
+            and row.get("conclusion") not in {"success","neutral","skipped"}]
+    if pending or failed:
+        names=[str(row.get("name") or row.get("id") or "unknown") for row in (pending+failed)[:8] if isinstance(row,dict)]
+        detail=", ".join(names) or "unknown check state"
+        raise ProbeError("checks_not_successful",
+                         f"PR head checks are pending or unsuccessful ({detail}); merge is blocked",
+                         status="denied")
     changed=await _pr_changed_paths(binding,repo,pr)
     requirements_change_ref=action.get("requirements_change_ref")
     if MANIFEST_PATH in changed and not requirements_change_ref:
