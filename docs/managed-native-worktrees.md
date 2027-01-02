@@ -13,7 +13,7 @@ connector schema: project `street-story` (or the canonical repository project),
 
 1. **Reuse or adopt before creating.** If a dedicated Git worktree
    already exists, bind it without moving, copying, checking out or editing it:
-   `payload={"mode":"adopt","task_ref":"<exact native thread UUID>",
+   `payload={"mode":"adopt","task_ref":"<native thread UUID or exact bound work_id>",
    "worktree":"<exact absolute existing path>",
    "expected_branch":"chatgpt/<exact branch>","expected_head":"<40-char SHA>"}`.
    Set the top-level Direct Ops project to the original canonical repository
@@ -22,19 +22,23 @@ connector schema: project `street-story` (or the canonical repository project),
    `adopt` is idempotent for the same receipt and refuses worktrees bound to
    another task. **Never create a second copy after an adoption failure.**
 
-   Otherwise **create once** with
-   `payload={"mode":"create","task_ref":"<exact native thread UUID>"}`.
-   `task_ref` must resolve through the native session store and its recorded
-   `cwd` must equal the canonical project root; invalid or cross-project
-   references fail before a receipt or worktree is created. Each receipt also
-   binds to the durable DevCoveer `work_id` carried in the `direct_ops_v2`
-   context; `create`, `adopt`, `status` and `finish` require the same work ID.
-   Open one work checkpoint for the task and carry it through every lifecycle
-   call. A different work ID cannot reuse or finish that receipt. The native
-   session store and work ID validate the task/project binding, but do not
-   cryptographically authenticate the MCP caller: always use the current UUID
-   injected by the native bridge, never one copied from a prior task or inferred
-   from a worktree name. Use a stable `request_key` for create retries.
+   Otherwise **create once** with `mode=create`. For a Codex Native task,
+   `task_ref` is the exact native thread UUID and must resolve through the native
+   session store with recorded `cwd` equal to the canonical project root. For a
+   ChatGPT Launcher/Direct Ops task, `task_ref` is the exact bound DevCoveer
+   `work_id` (format `work_<24 lowercase hex>`); the same `work_id` must be
+   carried as top-level Direct Ops metadata. The gateway validates that the
+   checkpoint belongs to this physical project, and the managed-worktree
+   lifecycle requires `task_ref == bound work_id`. Per-window Launcher job IDs
+   and ChatGPT chat IDs are never task identities. Both modes fail before a
+   receipt or worktree is created when identity/project binding is invalid.
+   Each receipt also binds to the durable DevCoveer `work_id`; `create`,
+   `adopt`, `status` and `finish` require the same work ID. A different
+   work ID cannot reuse or finish that receipt. The native session store and
+   work ID validate task/project binding, but do not cryptographically
+   authenticate the MCP caller: use the current bridge-injected native UUID
+   or exact gateway-bound work ID, never an identity copied from another task
+   or inferred from a worktree name. Use a stable `request_key` for create retries.
    `create` accepts `task_ref` only. It discovers `origin`'s advertised default
    branch with `git ls-remote --symref origin HEAD`, fetches that branch into its
    remote-tracking ref, verifies the fetched SHA against the remote HEAD, and
@@ -73,15 +77,17 @@ Old unrelated worktrees and active agents are outside this lifecycle.
 When the original checkout is actively modified by another agent, worktree
 integration waits until that checkout is clean rather than overwriting it.
 
-The lifecycle is scoped to an exact native task UUID and the existing durable
-DevCoveer `work_id`, with an on-disk receipt so interrupted tasks can resume.
-Native session existence/project `cwd` and the current work ID are checked
-before lifecycle operations. The session store does not expose an authenticated
-caller identity to Direct Ops, so `task_ref` remains a bridge-injected identity
-assertion, not an authorization credential; the work ID is an additional
-cross-operation binding, not a cryptographic token. Legacy receipts without
-that binding fail closed. No new daemon, queue, scheduled GC or mandatory
-per-task approval is introduced.
+The lifecycle is scoped to either an exact native task UUID or an exact
+gateway-bound DevCoveer `work_id`, with an on-disk receipt so interrupted tasks
+can resume. Native session existence/project `cwd` is checked for native tasks;
+for Launcher/Direct Ops tasks, the gateway validates the checkpoint against the
+resolved physical project and the lifecycle compares `task_ref` with that bound
+work ID. The session store does not expose an authenticated caller identity to
+Direct Ops, so a native `task_ref` remains a bridge-injected identity assertion,
+not an authorization credential; the work ID is an additional cross-operation
+binding, not a cryptographic token. Legacy receipts without that binding fail
+closed. No new daemon, queue, scheduled GC or mandatory per-task approval is
+introduced.
 
 Configured checkout roots may have a symlinked parent, such as the host's
 `.codex` home alias. Git registration and process-use checks compare physical
@@ -98,10 +104,11 @@ The one-time receipt migration corrects **only** this exact combination to
 investigated. A known failure does not authorize replaying a different
 mutation with the same request key.
 
-After checking `operation_get`, use the task's exact native UUID and
-registered existing worktree metadata with `mode=adopt` and a **new**
-descriptive request key. Read it back with `mode=status`; do not create a
-fresh checkout if the existing one is sound. Integration via `finish`
+After checking `operation_get`, use the task's exact native UUID (Codex
+Native) or exact gateway-bound `work_id` (Launcher/Direct Ops), plus registered
+existing worktree metadata with `mode=adopt` and a **new** descriptive request
+key. Read it back with `mode=status`; do not create a fresh checkout if the
+existing one is sound. Integration via `finish`
 requires a clean original target checkout; when another agent has uncommitted
 changes, the adopted copy and all its commits are preserved. The owner must
 not be told that a merge or cleanup succeeded when it was blocked.
