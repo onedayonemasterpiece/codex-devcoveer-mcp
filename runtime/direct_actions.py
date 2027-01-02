@@ -1480,9 +1480,12 @@ async def _legacy_run_host_action(project_root: str, project_id: str, action: di
     return result
 
 async def run_project_action(project_root: str, project_id: str, action: dict[str, Any], *,
-                            config_path: Path | None = None, receipt_surface: str = "typed") -> dict[str, Any]:
+                            config_path: Path | None = None, receipt_surface: str = "typed",
+                            recovery_root: str | None = None) -> dict[str, Any]:
+    """Record the action against its canonical checkpoint while executing in its selected checkout."""
     from process_recovery import recorded_call
-    return await recorded_call(project_root, project_id, "project_action", action,
+    ledger_root = recovery_root or project_root
+    return await recorded_call(ledger_root, project_id, "project_action", action,
         lambda: _legacy_run_project_action(project_root, project_id, action,
             config_path=config_path, receipt_surface=receipt_surface))
 
