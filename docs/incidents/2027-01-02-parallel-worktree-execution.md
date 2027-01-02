@@ -202,3 +202,58 @@ The local 512 MiB Source Handoff gate no longer blocks this implementation becau
 - **Focused tests:** task B's full `tests/test_direct_ops_gateway.py` run `op_6a5ed03630b780a0a86fce5e` passed: `23 passed in 1.97s`. Task A's full `tests/test_native_managed_worktrees.py` run `op_f169206bc1c226cbe83bb833` had `34 passed, 7 failed`; the failures are lifecycle finish/cleanup assertions where `_in_use` returned `worktree_in_use`. A separate one-test reproduction on the incident worktree also hit this guarded finish result. This local test-runner interaction is **not** being called a routing regression, because task routing and writes passed and CI is green; it remains a concrete unresolved lifecycle-smoke item to diagnose. The lifecycle guard correctly preserves rather than force-removes the test worktree.
 - **Canonical checkout preservation:** canonical checkout remains on `chatgpt/large-file-delete-hash-guard-20270101` at `ccd5d9ebe9c12125640b5deb9a1ef2ca999828f4`, with its prior tracked modifications and untracked evidence intact. No reset, clean, branch switch, broad staging, or unrelated worktree removal was performed.
 - **Incident status:** remains OPEN. Do not conflate source merge + installed modules + healthy tunnel with complete incident closure. Remaining work: identify which PID/file descriptor triggers the local `_in_use` result during finish tests, verify safe self-integration after the original canonical checkout is clean, and measure productive parallel Launcher execution over a real task interval. Preserve all unrelated dirty/unique worktrees.
+
+
+### 2027-01-02 09:41 UTC — post-merge live routing and lifecycle diagnosis
+
+#### Runtime proof of task-owned execution
+
+The merged routing change is installed from exact main SHA `5db0939f3106af0a89aa021fd004b04fb40e84c8`; the registered MCP tunnel is active/running after the restart. Two independent managed task worktrees were created from that same SHA:
+
+- A: `work_aae16f93cbe83166fcdee012`, branch `chatgpt/devcoveer-codex-devcoveer-mcp-work_aae16f93cbe83166fcdee012`, path `/home/dev/.local/share/devcoveer/auth/codex/worktrees/devcoveer-managed/codex-devcoveer-mcp-work_aae16f93cbe83166fcdee012`.
+- B: `work_51de3fdc9681c0ccd8357bfd`, branch `chatgpt/devcoveer-codex-devcoveer-mcp-work_51de3fdc9681c0ccd8357bfd`, path `/home/dev/.local/share/devcoveer/auth/codex/worktrees/devcoveer-managed/codex-devcoveer-mcp-work_51de3fdc9681c0ccd8357bfd`.
+
+Actual live `project_probe.git_state` calls with each bound work_id returned the matching distinct physical `cwd`, distinct branch, and same base HEAD. Two simultaneous task-bound writes succeeded with separate durable operation receipts and different content SHA-256:
+
+- A write operation `op_1ff3f5c72ae5a0086ab84e22`, SHA-256 `c72a04325626fa6d4a1dec0b87961f18e38ee1ebf270431043908ba5202ca580`.
+- B write operation `op_945ed07a5410313fe16912e2`, SHA-256 `8f30f9321ebce86749e3444b326b868db650ba79d61ee7fd0db40877d526c725`.
+
+The two task-specific focused routing/regression sets then ran concurrently in their separate worktrees and both passed:
+- A job `job_0e64da2363df28b706981750`: **13 passed in 2.47s**.
+- B job `job_53beeef54c664c30f67ba254`: **13 passed in 2.95s**.
+
+Those 13 tests cover exact gateway project_probe/action routing, work_id ownership, stale/finished/missing receipt fail-closed, legacy no-receipt fallback, canonical lifecycle/recovery ledger placement, write_text and run_tool routing, and expected_head validation against the task checkout. This is live installed-runtime proof, not mocked dispatch.
+
+After the smoke, only this session's marker files and its own temporary helper scripts were deleted with expected-SHA guards. Both A and B finished clean at main base SHA with empty staged/unstaged/untracked sets. The canonical checkout was re-read at the end and remains on branch `chatgpt/large-file-delete-hash-guard-20270101`, HEAD `ccd5d9ebe9c12125640b5deb9a1ef2ca999828f4`, tracked digest `46a0fa51b8c0bf18ba6e59ecb8abfc2138f06582e5cbbcd226a09aa0478df30d`; no canonical checkout content or branch was changed. Two earlier pre-existing smoke worktrees were inspected but not modified.
+
+#### Remaining lifecycle defect found in full suite
+
+Two full-suite test jobs were also run simultaneously from A and B. Each reported **633 passed, 7 failed, 4 skipped, 2 subtests passed**. All seven failures are in existing managed-worktree finish/retirement lifecycle tests; the blocker is `worktree_in_use`. A serial isolated reproduction of `test_create_merge_and_cleanup_same_owned_checkout` also fails, ruling out concurrency of the test processes as the sole cause.
+
+The diagnostic isolated a real false positive in `native_managed_worktrees._in_use()`:
+- It encountered PID `2587`, process `ssh-agent`, UID `1001`.
+- `/proc/2587/status` identifies `ssh-agent`, Uid `1001`; cgroup is exactly `0::/user.slice/user-1001.slice/user@1001.service/app.slice/ssh-agent.service`; loginuid `1001`; sessionid `1`.
+- The same-UID process intentionally hides `cwd`, `exe` and `fd` from same-UID peers; enumerating `/proc/2587/fd` returns `PermissionError(13, 'Permission denied')`.
+- The instrumented scan found **no matching cwd or FD under the target worktree**, but the current conservative code returns `True` for every inaccessible FD directory. In a separate fresh temporary Git repo, `managed_worktree finish` successfully merged the feature into main (`state=integrated`, exact integrated HEAD was returned) and then remained blocked from retirement solely by this false-positive process scan.
+
+This is not a Git conflict or writer lock. It is an overly broad process-scan classification. A narrow follow-up code change is proposed:
+- PR #204: https://github.com/onedayonemasterpiece/codex-devcoveer-mcp/pull/204
+- Branch: `chatgpt/fix-managed-worktree-ssh-agent-proc-scan-20270102`
+- Head: `973f97551af3f380e47c9e7e4655431c5da1c474`
+- It skips only the exact current-user `ssh-agent` process when both `comm=ssh-agent` and the cgroup exactly matches `user@UID.service/app.slice/ssh-agent.service`. All other unreadable process/FD entries remain fail-closed. Added tests cover the exact positive case and negative lookalikes (wrong unit, wrong scope, wrong process name).
+- Latest CI status at this note: not yet returned by GitHub; do not assume pass until the PR Actions run completes.
+
+#### Close criteria still outstanding
+
+- [x] Merged task-worktree route and focused CI passed.
+- [x] Installed exact merged main and verified live task-bound routing of two distinct work_ids.
+- [x] Concurrent independent task writes with separate operation receipts and distinct bytes.
+- [x] Concurrent focused routing regressions passed in both separate worktrees (13/13 each).
+- [x] Both A/B smoke worktrees returned clean after removal of only session-created files; canonical dirty checkout unchanged.
+- [ ] Merge and deploy PR #204 only after its full CI passes.
+- [ ] Repeat lifecycle finish/cleanup regression after deployment; prove real active process still blocks cleanup while the protected ssh-agent alone does not.
+- [ ] Run a complete full pytest suite on the deployed version; target is no lifecycle failures.
+- [ ] Confirm each task owner can self-integrate a clean branch into the shared target when permitted. Full live Launcher multi-task integration still requires a clean target checkout; the canonical target here is intentionally dirty and must not be reset or cleaned.
+- [ ] Reconcile and remove/retire only the session-owned managed smoke worktree records when target-state and manager lifecycle prove it safe. Preserve the two other pre-existing lanes.
+- [ ] Close incident only after all live lifecycle and integration gates pass.
+
